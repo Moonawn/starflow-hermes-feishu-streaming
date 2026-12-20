@@ -13,7 +13,7 @@ from .model import Phase, digest
 from .telemetry import (TIMELINE_LIMIT, cache_hit, metric_lines, output_speed, remaining_time_detail,
                         safe_model_name, starflow_line, starflow_model)
 
-CARD_BYTES = 24_000  # Conservative project budget, not an asserted Feishu API limit.
+CARD_BYTES = 28_500  # Conservative ceiling below Feishu's 30 KB CardKit JSON limit.
 LIVE_TAIL_CHARS = 1200
 LIVE_TAIL_STEP = 800
 ACTIVITY_VISIBLE_TOOLS = 12
@@ -1074,7 +1074,7 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
     recipient_name = literal(phase.header.get("recipient_name", "")) if phase.header.get("recipient_name") else ""
     recipient_role = str(phase.header.get("recipient_role") or "")
     recipient_chat = str(phase.header.get("chat_type") or "")
-    if recipient_name or recipient_role == "owner":
+    if recipient_name or recipient_role in {"owner", "member"}:
         if recipient_chat == "dm":
             lead = "↳ DM ·" if en else "↳ 私聊 ·"
             display_who = f"**{recipient_name}**" if recipient_name else ("**Owner**" if en else "**本人**")
@@ -1086,8 +1086,12 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
             rec_content = f"<font color='grey'>{lead}</font>  {who}{tag}"
         else:
             lead = "↳ To" if en else "↳ 回复"
-            tag = "<text_tag color='neutral'>Member</text_tag>" if en else "<text_tag color='neutral'>群成员</text_tag>"
-            rec_content = f"<font color='grey'>{lead}</font>  **{recipient_name}**  {tag}"
+            if recipient_name:
+                tag = "<text_tag color='neutral'>Member</text_tag>" if en else "<text_tag color='neutral'>群成员</text_tag>"
+                rec_content = f"<font color='grey'>{lead}</font>  **{recipient_name}**  {tag}"
+            else:
+                tag = "<text_tag color='neutral'>Group Member</text_tag>" if en else "<text_tag color='neutral'>群成员</text_tag>"
+                rec_content = f"<font color='grey'>{lead}</font>  {tag}"
         elements.append({"tag": "markdown", "element_id": "recipient", "text_size": "notation", "content": rec_content})
     # A character costs at least one encoded byte. Skip full serialization for
     # clearly oversized snapshots. The Phase always retains the complete body.
@@ -1169,6 +1173,13 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                     compact_rows.append(row)
             if compact_rows != rows:
                 elements[-1]["elements"] = [md("长文优先展示正文，轮次按摘要呈现。"), *compact_rows]
+                if len(json.dumps(doc, ensure_ascii=False).encode()) <= CARD_BYTES:
+                    return doc
+            # Second-stage compaction for very long replies (~25–28 KB): shrink
+            # the collapsed metrics panel body to a single concise line before
+            # giving up on the card.
+            if elements and elements[-1].get("element_id") == "metrics":
+                elements[-1]["elements"] = [md("Long reply — detailed breakdown compacted." if en else "长文优先展示正文，明细已折叠精简。")]
                 if len(json.dumps(doc, ensure_ascii=False).encode()) <= CARD_BYTES:
                     return doc
         if phase.terminal or len(phase.body) <= LIVE_TAIL_CHARS:

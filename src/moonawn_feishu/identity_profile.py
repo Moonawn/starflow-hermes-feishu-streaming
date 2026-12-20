@@ -40,12 +40,17 @@ def resolve_recipient_identity(
     *,
     admin_ids=None,
     show_recipient: str = "group",
+    aliases: dict | None = None,
 ) -> dict:
     """Resolve safe public recipient identity from an inbound SessionSource.
 
     Never performs network I/O and never exposes raw platform OpenIDs/UnionIDs.
     By default (``show_recipient="group"``), recipient attribution appears only
     in multi-user group/channel/thread chats so DMs remain uncluttered.
+    In external groups where Feishu omits sender names, optional local
+    ``recipient_aliases`` (keyed by sender ID) can supply a display name; if
+    still unknown in a group chat, returns ``recipient_role="member"`` so the
+    card still distinguishes owners from group members without leaking IDs.
     """
     mode = str(show_recipient or "group").strip().lower()
     if mode not in _VALID_SHOW_RECIPIENT:
@@ -57,15 +62,22 @@ def resolve_recipient_identity(
     if mode == "group" and not is_group:
         return {}
     name = sanitize_recipient_label(getattr(source, "user_name", None))
-    admins = {str(x) for x in (admin_ids or ()) if x}
-    sender_ids = {
+    sender_ids_ordered = [
         str(x) for x in (
             getattr(source, "user_id", None),
             getattr(source, "user_id_alt", None),
         ) if x
-    }
+    ]
+    if not name and isinstance(aliases, dict):
+        for sid in sender_ids_ordered:
+            mapped = sanitize_recipient_label(aliases.get(sid))
+            if mapped:
+                name = mapped
+                break
+    admins = {str(x) for x in (admin_ids or ()) if x}
+    sender_ids = set(sender_ids_ordered)
     is_owner = bool(admins and sender_ids and (sender_ids & admins))
-    if not name and not is_owner:
+    if not name and not is_owner and not is_group:
         return {}
     return {
         "recipient_name": name,
@@ -203,6 +215,15 @@ def resolve_profile_identity(
     if show_recipient not in _VALID_SHOW_RECIPIENT:
         show_recipient = ""
 
+    raw_aliases = file_cfg.get("recipient_aliases")
+    recipient_aliases = {}
+    if isinstance(raw_aliases, dict):
+        for k, v in raw_aliases.items():
+            if isinstance(k, str) and k.strip():
+                cleaned = sanitize_recipient_label(v)
+                if cleaned:
+                    recipient_aliases[k.strip()] = cleaned
+
     if profile_name != "default":
         if not label:
             label = sanitize_identity_label(profile_name)
@@ -232,4 +253,6 @@ def resolve_profile_identity(
         result["role_color"] = role_color
     if show_recipient:
         result["show_recipient"] = show_recipient
+    if recipient_aliases:
+        result["recipient_aliases"] = recipient_aliases
     return result

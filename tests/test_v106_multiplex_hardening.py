@@ -809,7 +809,13 @@ class StreamResilienceRegressionTests(unittest.TestCase):
         self.assertEqual(owner_rec, {"recipient_name": "安月", "recipient_role": "owner", "chat_type": "group"})
         self.assertEqual(member_rec, {"recipient_name": "Alice", "recipient_role": "member", "chat_type": "group"})
         self.assertEqual(dm_rec, {})
-        self.assertEqual(raw_rec, {})
+        # Raw platform IDs are stripped (never leaked), while group member role is still attributed
+        self.assertEqual(raw_rec, {"recipient_name": "", "recipient_role": "member", "chat_type": "group"})
+        # Optional local alias maps external user IDs cleanly without network lookups
+        aliased = resolve_recipient_identity(
+            raw_id_src, admin_ids={"admin-1"}, show_recipient="group", aliases={"user-3": "Partner"}
+        )
+        self.assertEqual(aliased, {"recipient_name": "Partner", "recipient_role": "member", "chat_type": "group"})
 
         # Render child card in group chat replying to owner: header has Subagent tag,
         # recipient element is separate from answer, and body_text stays 100% pure.
@@ -865,6 +871,50 @@ class StreamResilienceRegressionTests(unittest.TestCase):
         self.assertIsNotNone(rec_member_el)
         self.assertIn("Alice", rec_member_el["content"])
         self.assertIn("Member", rec_member_el["content"])
+
+        # Unnamed external group member still gets Group Member badge without leaking IDs
+        anon_phase = Phase(Identity(Route("a", "a", "default", "c"), "t-anon"))
+        anon_phase.header = {
+            "style": "starflow", "edition": "veil", "header_mode": "studio", "locale": "en",
+            "identity_label": "月芒", "png": "img_still", **raw_rec,
+        }
+        anon_phase.body = "ok"
+        anon_phase.terminal = "final"
+        anon_card = render(anon_phase)
+        anon_rec_el = next((e for e in anon_card["body"]["elements"] if e.get("element_id") == "recipient"), None)
+        self.assertIsNotNone(anon_rec_el)
+        self.assertIn("Group Member", anon_rec_el["content"])
+        self.assertNotIn("secret999", anon_rec_el["content"])
+
+    def test_25kb_long_chinese_reply_stays_in_card_and_group_hides_plugin_update_notices(self):
+        from moonawn_feishu.plugin import _group_internal_ops_notice
+        from moonawn_feishu.render import CARD_BYTES, body_text, render
+
+        # 8,000-char Chinese reply (~24 KB body + chrome ~26 KB) stays on one card under 28.5 KB budget
+        long_text = ("这是一个用于验证长文单卡展示的中文段落。\n\n") * 400
+        phase = Phase(Identity(Route("a", "a", "default", "c"), "t-long"))
+        phase.header = {
+            "style": "starflow", "edition": "veil", "header_mode": "studio", "locale": "en",
+            "identity_label": "月芒", "png": "img_still",
+        }
+        phase.body = long_text
+        phase.terminal = "final"
+        phase.metrics = {"elapsed_s": 219.1, "iteration": 2, "usage": {"input": 50000, "output": 3200}}
+        card = render(phase)
+        self.assertEqual(body_text(card), long_text)
+        self.assertLessEqual(len(json.dumps(card, ensure_ascii=False).encode("utf-8")), CARD_BYTES)
+
+        # Internal plugin auto-update notice suppressed in group chats, preserved in DMs
+        group_src = types.SimpleNamespace(chat_type="group")
+        dm_src = types.SimpleNamespace(chat_type="dm")
+        update_notice = types.SimpleNamespace(
+            key="plugin-auto-apply.1",
+            text="✓ Plugins updated automatically: advanced-delegation. Turn this off with `hermes plugins auto-update off`.",
+        )
+        normal_notice = types.SimpleNamespace(key="user.1", text="Task reminder")
+        self.assertTrue(_group_internal_ops_notice(group_src, update_notice))
+        self.assertFalse(_group_internal_ops_notice(dm_src, update_notice))
+        self.assertFalse(_group_internal_ops_notice(group_src, normal_notice))
 
 
 if __name__ == "__main__":

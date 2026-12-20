@@ -138,6 +138,22 @@ def _redundant_install_notice(adapter, notice):
         return False
 
 
+def _group_internal_ops_notice(source, notice) -> bool:
+    """Suppress internal Hermes plugin/CLI admin notices inside group chats."""
+    chat_type = str(getattr(source, "chat_type", "") or "").strip().lower()
+    if chat_type not in {"group", "channel", "thread"}:
+        return False
+    key = str(getattr(notice, "key", "") or "")
+    text = str(getattr(notice, "text", "") or "")
+    if key.startswith(("startup-warning.", "plugin-auto-apply", "plugins-auto-update")):
+        return True
+    if ("Plugins updated automatically:" in text
+            or "hermes plugins auto-update" in text
+            or "hermes plugins update " in text):
+        return True
+    return False
+
+
 class ManagedConsumer:
     def __init__(self, adapter, chat_id, config=None, metadata=None, on_new_message=None,
                  on_before_finalize=None, initial_reply_to_id=None, run_still_current=None):
@@ -195,11 +211,14 @@ class ManagedConsumer:
             return
         self.telemetry.attach(agent)
         native_notice = getattr(agent, "notice_callback", None)
-        if callable(native_notice) and getattr(self.adapter, "_moonawn_official_dependency", False):
+        if callable(native_notice):
             @wraps(native_notice)
             def notify(notice):
-                if _redundant_install_notice(self.adapter, notice):
+                if getattr(self.adapter, "_moonawn_official_dependency", False) and _redundant_install_notice(self.adapter, notice):
                     logging.getLogger(__name__).info("Feishu catalog notice routed to startup log: active adapter owns Feishu")
+                    return
+                if _group_internal_ops_notice(self.source, notice):
+                    logging.getLogger(__name__).info("Suppressed internal Hermes admin notice in group chat")
                     return
                 return native_notice(notice)
             agent.notice_callback = notify
@@ -784,6 +803,7 @@ def adapter_class(native):
                 source,
                 admin_ids=getattr(self, "_admins", None),
                 show_recipient=identity.get("show_recipient", "group"),
+                aliases=identity.get("recipient_aliases"),
             )
             if (identity.get("identity_label") or identity.get("default_style")
                     or identity.get("locale") or identity.get("transient_banner")
