@@ -16,6 +16,7 @@ from .headers import SCENES, THEMES
 _SAFE_PROFILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 _SAFE_LABEL = re.compile(r"[^\w\u4e00-\u9fff·\- ]+", re.UNICODE)
 _INTERNAL_ID = re.compile(r"^(?:ou|oc|om|omt|on|cli)_[A-Za-z0-9]+$")
+_SAFE_OPEN_ID = re.compile(r"^ou_[A-Za-z0-9]{6,64}$")
 _VALID_ROLE_COLORS = frozenset({"blue", "indigo", "purple", "turquoise", "green", "orange", "wathet", "violet", "grey", "neutral"})
 _VALID_SHOW_RECIPIENT = frozenset({"group", "always", "off"})
 
@@ -32,7 +33,13 @@ def sanitize_identity_label(value: str | None, *, limit: int = 16) -> str:
 
 def sanitize_recipient_label(value: str | None, *, limit: int = 24) -> str:
     """Sanitize a Feishu speaker/user display name for public card context."""
+    if isinstance(value, str) and re.search(r"\bou_[A-Za-z0-9]+", value):
+        return ""
     return sanitize_identity_label(value, limit=limit)
+
+
+def safe_open_id(value) -> str:
+    return value if isinstance(value, str) and _SAFE_OPEN_ID.fullmatch(value) else ""
 
 
 def resolve_recipient_identity(
@@ -40,18 +47,9 @@ def resolve_recipient_identity(
     *,
     admin_ids=None,
     show_recipient: str = "group",
-    aliases: dict | None = None,
+    open_id: str | None = None,
 ) -> dict:
-    """Resolve safe public recipient identity from an inbound SessionSource.
-
-    Never performs network I/O and never exposes raw platform OpenIDs/UnionIDs.
-    By default (``show_recipient="group"``), recipient attribution appears only
-    in multi-user group/channel/thread chats so DMs remain uncluttered.
-    In external groups where Feishu omits sender names, optional local
-    ``recipient_aliases`` (keyed by sender ID) can supply a display name; if
-    still unknown in a group chat, returns ``recipient_role="member"`` so the
-    card still distinguishes owners from group members without leaking IDs.
-    """
+    """Resolve a native mention and safe display fallback without a directory lookup."""
     mode = str(show_recipient or "group").strip().lower()
     if mode not in _VALID_SHOW_RECIPIENT:
         mode = "group"
@@ -62,24 +60,15 @@ def resolve_recipient_identity(
     if mode == "group" and not is_group:
         return {}
     name = sanitize_recipient_label(getattr(source, "user_name", None))
-    sender_ids_ordered = [
-        str(x) for x in (
-            getattr(source, "user_id", None),
-            getattr(source, "user_id_alt", None),
-        ) if x
-    ]
-    if not name and isinstance(aliases, dict):
-        for sid in sender_ids_ordered:
-            mapped = sanitize_recipient_label(aliases.get(sid))
-            if mapped:
-                name = mapped
-                break
+    user_id = getattr(source, "user_id", None)
+    oid = safe_open_id(open_id) or safe_open_id(user_id)
+    sender_ids = {str(x) for x in (user_id, getattr(source, "user_id_alt", None), oid) if x}
     admins = {str(x) for x in (admin_ids or ()) if x}
-    sender_ids = set(sender_ids_ordered)
-    is_owner = bool(admins and sender_ids and (sender_ids & admins))
-    if not name and not is_owner and not is_group:
+    is_owner = bool(sender_ids & admins)
+    if not (oid or name or is_owner or is_group):
         return {}
     return {
+        **({"recipient_open_id": oid} if oid else {}),
         "recipient_name": name,
         "recipient_role": "owner" if is_owner else "member",
         "chat_type": chat_type or ("group" if is_group else "dm"),
@@ -215,14 +204,8 @@ def resolve_profile_identity(
     if show_recipient not in _VALID_SHOW_RECIPIENT:
         show_recipient = ""
 
-    raw_aliases = file_cfg.get("recipient_aliases")
-    recipient_aliases = {}
-    if isinstance(raw_aliases, dict):
-        for k, v in raw_aliases.items():
-            if isinstance(k, str) and k.strip():
-                cleaned = sanitize_recipient_label(v)
-                if cleaned:
-                    recipient_aliases[k.strip()] = cleaned
+    oversize_mode = str(source_env.get("MOONAWN_FEISHU_OVERSIZE_MODE")
+                        or file_cfg.get("oversize_mode") or "").strip().lower()
 
     if profile_name != "default":
         if not label:
@@ -253,6 +236,6 @@ def resolve_profile_identity(
         result["role_color"] = role_color
     if show_recipient:
         result["show_recipient"] = show_recipient
-    if recipient_aliases:
-        result["recipient_aliases"] = recipient_aliases
+    if oversize_mode in {"split_cards", "text"}:
+        result["oversize_mode"] = oversize_mode
     return result

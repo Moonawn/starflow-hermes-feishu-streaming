@@ -8,6 +8,7 @@ import re
 import math
 from .headers import (SCENES, THEMES, colors, compact_identity_header, scene_header,
                       starflow_art, studio_scene_header, themed_header)
+from .identity_profile import safe_open_id, sanitize_recipient_label
 from .tool_display import redact_paths
 from .model import Phase, digest
 from .telemetry import (TIMELINE_LIMIT, cache_hit, metric_lines, output_speed, remaining_time_detail,
@@ -910,23 +911,30 @@ def scene_summary(phase, metrics, status, tool_running, *, locale=""):
     return fields[0] + ("<font color='grey'>　" + " · ".join(fields[1:]) + "</font>" if len(fields) > 1 else "")
 
 
-def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy_key: str = "") -> dict:
+def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy_key: str = "",
+           part_index: int = 0, part_total: int = 0) -> dict:
     metrics = dict(phase.metrics or {})
     locale = phase.header.get("locale", "")
     en = locale == "en"
-    transient_done = bool(phase.header.get("transient_banner") and phase.terminal)
+    continuing = part_index < part_total
+    part_label = f"Part {part_index}/{part_total}" if en else f"第 {part_index}/{part_total} 部分"
+    transient_done = bool(phase.header.get("transient_banner") and phase.terminal and not part_total)
     status, tag_color, detail = stage_display(phase, locale=locale)
     waiting = bool(phase.clarify_prompt or phase.status == "waiting" or metrics.get("waiting"))
     tool_running = status in {"调用中", "Running"}
     scene_title = scene_summary(phase, metrics, status, tool_running, locale=locale) if phase.scene_flow else ""
-    if phase.identity.phase:
+    if continuing:
+        status, tag_color = part_label, "blue"
+    elif part_total and phase.terminal == "final":
+        status, tag_color = ("✓ Done" if en else "✓ 已完成"), "green"
+    elif phase.identity.phase and not part_total:
         status = (f"Part {phase.identity.phase} · {status}" if en else f"补充答复 {phase.identity.phase} · {status}")
 
     style = phase.header.get("style", "galaxy")
     themed = style in THEMES
     starflow = style == "starflow"
     flow = starflow and phase.header_layout >= 4
-    short_reply = (phase.terminal == "final" and phase.mode == "card" and 0 < len(phase.body) <= 60
+    short_reply = (not part_total and phase.terminal == "final" and phase.mode == "card" and 0 < len(phase.body) <= 60
                    and "\n" not in phase.body and metrics.get("elapsed", 0) <= 8
                    and not phase.tool_count and not phase.tools and not phase.identity.phase
                    and metrics.get("iteration", 0) in (0, 1))
@@ -972,11 +980,12 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                     detail = ""
                 status = status.replace("答复完成", "已完成").replace("待首字", "生成中")
             shade = "green" if phase.terminal == "final" else "grey" if tag_color == "neutral" else tag_color
-            badge["content"] = f"<font color='{shade}'>{literal(status)}</font>"
+            if not part_total:
+                badge["content"] = f"<font color='{shade}'>{literal(status)}</font>"
         if phase.scene_flow:
             topic = phase.header.get("title", "")
             scene = SCENES[phase.header["edition"]]
-            studio_mode = phase.header.get("header_mode") == "studio"
+            studio_mode = phase.header.get("header_mode") == "studio" or part_total
             if transient_done:
                 elements[0] = compact_identity_header(
                     literal(topic) if len(topic) <= 12 else "",
@@ -992,7 +1001,10 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                     elapsed_txt = short_elapsed(elapsed_s)
                 else:
                     elapsed_txt = ""
-                if phase.terminal == "final":
+                if part_total:
+                    badge_txt, badge_col = status, tag_color
+                    sub_txt = "" if continuing else part_label
+                elif phase.terminal == "final":
                     badge_txt = "✓ Done" if en else "✓ 已完成"
                     badge_col = "green"
                     sub_txt = elapsed_txt
@@ -1069,29 +1081,32 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                                             identity_label=identity_label)
         if short_reply and not starflow:
             elements[0]["padding"] = "2px 8px 2px 8px"
+    if part_total and not continuing and not phase.scene_flow:
+        badge["content"] = f"<font color='grey'>{part_label}</font>  " + badge["content"]
     # Optional recipient attribution bar (kept outside the answer element so
     # body_text() and CardKit update_body streaming stay 100% pure).
-    recipient_name = literal(phase.header.get("recipient_name", "")) if phase.header.get("recipient_name") else ""
+    oid = safe_open_id(phase.header.get("recipient_open_id"))
+    recipient_name = literal(sanitize_recipient_label(phase.header.get("recipient_name")))
     recipient_role = str(phase.header.get("recipient_role") or "")
     recipient_chat = str(phase.header.get("chat_type") or "")
-    if recipient_name or recipient_role in {"owner", "member"}:
+    if oid or recipient_name or recipient_role in {"owner", "member"}:
+        owner = recipient_role == "owner"
+        who = f"<at id={oid}></at>" if oid else ""
+        if not who and recipient_name:
+            mark = "✦ " if owner and recipient_chat != "dm" else ""
+            who = f"**{mark}{recipient_name}**"
         if recipient_chat == "dm":
             lead = "↳ DM ·" if en else "↳ 私聊 ·"
-            display_who = f"**{recipient_name}**" if recipient_name else ("**Owner**" if en else "**本人**")
+            display_who = who or ("**Owner**" if en else "**本人**")
             rec_content = f"<font color='grey'>{lead}</font>  {display_who}"
-        elif recipient_role == "owner":
-            lead = "↳ To" if en else "↳ 回复"
-            tag = "<text_tag color='indigo'>Owner</text_tag>" if en else "<text_tag color='indigo'>主人</text_tag>"
-            who = f"**✦ {recipient_name}**  " if recipient_name else ""
-            rec_content = f"<font color='grey'>{lead}</font>  {who}{tag}"
         else:
             lead = "↳ To" if en else "↳ 回复"
-            if recipient_name:
-                tag = "<text_tag color='neutral'>Member</text_tag>" if en else "<text_tag color='neutral'>群成员</text_tag>"
-                rec_content = f"<font color='grey'>{lead}</font>  **{recipient_name}**  {tag}"
+            if owner:
+                label, color = ("Owner" if en else "主人"), "indigo"
             else:
-                tag = "<text_tag color='neutral'>Group Member</text_tag>" if en else "<text_tag color='neutral'>群成员</text_tag>"
-                rec_content = f"<font color='grey'>{lead}</font>  {tag}"
+                label, color = (("Member" if who else "Group Member") if en else "群成员"), "neutral"
+            tag = f"<text_tag color='{color}'>{label}</text_tag>"
+            rec_content = "  ".join(filter(None, (f"<font color='grey'>{lead}</font>", who, tag)))
         elements.append({"tag": "markdown", "element_id": "recipient", "text_size": "notation", "content": rec_content})
     # A character costs at least one encoded byte. Skip full serialization for
     # clearly oversized snapshots. The Phase always retains the complete body.
@@ -1111,31 +1126,36 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         if animate and ripple_key and not starflow:
             continuation["icon"] = {"tag": "custom_icon", "img_key": ripple_key}
         elements.append(continuation)
-    if phase.terminal in {"cancel", "error"}:
+    if not continuing and phase.terminal in {"cancel", "error"}:
         notice_text = (("Partial output preserved." if phase.body else "No complete reply generated.") if en
                        else ("已有内容已保留。" if phase.body else "本次未生成完整答复。"))
         elements.append({"tag": "markdown", "element_id": "notice", "text_size": "notation",
                          "content": notice_text})
     if phase.terminal:
         metrics["eta"] = {**metrics.get("eta", {}), "state": "finished"}
-    # The summary IS the disclosure header: one footer line, no second panel.
     compact = bool(phase.identity.route.thread)
-    line = (starflow_line(metrics, minimal=phase.compact_footer, reported_only=phase.native_flow,
-                          show_rate=bool(phase.body) and not tool_running, locale=locale) if flow else
-            metric_lines(metrics, compact=compact, minimal=phase.compact_footer, starflow=starflow)[0])
-    content = literal(line)
-    loop = str(metrics["iteration"]) if metrics.get("iteration") else "—" if (compact or en) else "待启动"
-    number = "" if phase.native_flow and not metrics.get("iteration") else f" {loop}"
-    loop_label = "Loop" if en else "Agentloop"
-    title = f"**{loop_label}{number}**" + (f"<font color='grey'> · {content}</font>" if line else "")
-    rows = activity_rows(phase, metrics)
-    if not phase.scene_flow:
-        elements.append({"tag": "hr", "element_id": "metrics_rule"})
-    elements.append(disclosure(scene_title or title, rows, element_id="metrics"))
-    if flow:
-        elements[-1]["header"]["padding"] = "2px 0px 2px 0px"
-    if phase.terminal == "final" and phase.mode == "card" and not starflow:
-        elements[-1]["header"]["title"]["content"] = "✓ " + title
+    if continuing:
+        cue = "Continued below ↓" if en else "后续见下方接续卡片 ↓"
+        elements.append({**md(f"<font color='grey'>{cue} · {part_label}</font>"),
+                         "element_id": "metrics", "text_size": "notation"})
+    else:
+        # The summary IS the disclosure header: one footer line, no second panel.
+        line = (starflow_line(metrics, minimal=phase.compact_footer, reported_only=phase.native_flow,
+                              show_rate=bool(phase.body) and not tool_running, locale=locale) if flow else
+                metric_lines(metrics, compact=compact, minimal=phase.compact_footer, starflow=starflow)[0])
+        content = literal(line)
+        loop = str(metrics["iteration"]) if metrics.get("iteration") else "—" if (compact or en) else "待启动"
+        number = "" if phase.native_flow and not metrics.get("iteration") else f" {loop}"
+        loop_label = "Loop" if en else "Agentloop"
+        title = f"**{loop_label}{number}**" + (f"<font color='grey'> · {content}</font>" if line else "")
+        rows = activity_rows(phase, metrics)
+        if not phase.scene_flow:
+            elements.append({"tag": "hr", "element_id": "metrics_rule"})
+        elements.append(disclosure(scene_title or title, rows, element_id="metrics"))
+        if flow:
+            elements[-1]["header"]["padding"] = "2px 0px 2px 0px"
+        if phase.terminal == "final" and phase.mode == "card" and not starflow:
+            elements[-1]["header"]["title"]["content"] = "✓ " + title
     doc = {"schema": "2.0", "config": {"update_multi": True, "streaming_mode": phase.seal != "closed" and phase.typing,
                                          "summary": {"content": summary_text(phase.body[:1024]) or status},
                                          "streaming_config": {"print_frequency_ms": {"default": 50},
@@ -1160,7 +1180,7 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         doc["body"]["vertical_spacing"] = "8px"
         doc["body"]["padding"] = "10px 12px 10px 12px"
     if large_body or len(json.dumps(doc, ensure_ascii=False).encode()) > CARD_BYTES:
-        if phase.terminal and not large_body:
+        if phase.terminal and not large_body and not part_total:
             # Keep a borderline report on its original card. Drop the verbose
             # per-round drilldowns first; the original answer, critical calls
             # and usage counters still participate in the final byte check.
@@ -1473,6 +1493,46 @@ def _markdown_blocks(text, size):
         offset = end
     if (table or fence) and offset - start <= size:
         yield start, offset
+
+
+def card_chunks(text: str, max_bytes: int = 18_000) -> list[str]:
+    """Pack exact UTF-8 slices, keeping any fence or table that fits on one card."""
+    if max_bytes < 1:
+        raise ValueError("card byte limit must be positive")
+    encoded = text.encode()
+    if len(encoded) <= max_bytes:
+        return [text] if text else []
+    blocks = _markdown_blocks(text, len(text))
+    block = next(blocks, None)
+    parts, start, offset = [], 0, 0
+    while len(encoded) - offset > max_bytes:
+        # Only the upper bound can bisect a code point. Slice the original
+        # text for output so a partial character stays on the following card.
+        window = encoded[offset:offset + max_bytes].decode("utf-8", errors="ignore")
+        if not window:
+            raise ValueError("card byte limit cannot fit a single character")
+        end = start + len(window)
+        if len(window) > 1 and text[end - 1:end + 1] == "\r\n":
+            end -= 1
+        cut = 0
+        for match in re.finditer(r"\n(?:\r?\n|(?= {0,3}#{1,6}[ \t]))", text[start:end]):
+            cut = start + match.end()
+        if not cut:
+            line = text.rfind("\n", start, end)
+            cut = line + 1 if line >= start else end
+        while block and block[1] <= cut:
+            block = next(blocks, None)
+        if block and block[0] < cut:
+            if block[1] <= end:
+                cut = block[1]
+            elif block[0] > start:
+                cut = block[0]
+        parts.append(text[start:cut])
+        offset += len(parts[-1].encode())
+        start = cut
+    if start < len(text):
+        parts.append(text[start:])
+    return parts
 
 
 def chunks(text: str, size: int = 3000) -> list[str]:

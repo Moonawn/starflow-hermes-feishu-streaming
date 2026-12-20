@@ -785,7 +785,7 @@ def adapter_class(native):
                 else:
                     logger.info('Streaming stage=stop_dispatch elapsed_ms=%d', elapsed * 1000)
 
-        def _moonawn_scope(self, source, session_key, inbound_id, anchor):
+        def _moonawn_scope(self, source, session_key, inbound_id, anchor, *, sender_open_id=None):
             from hermes_constants import get_hermes_home
             if Path(get_hermes_home()).resolve() != self._moonawn_home:
                 raise Conflict("multiplexed profiles require separate delivery runtimes")
@@ -803,12 +803,12 @@ def adapter_class(native):
                 source,
                 admin_ids=getattr(self, "_admins", None),
                 show_recipient=identity.get("show_recipient", "group"),
-                aliases=identity.get("recipient_aliases"),
+                open_id=sender_open_id,
             )
             if (identity.get("identity_label") or identity.get("default_style")
                     or identity.get("locale") or identity.get("transient_banner")
                     or identity.get("header_mode") or identity.get("role_badge")
-                    or identity.get("thinking_card_delay_s") or recipient):
+                    or identity.get("thinking_card_delay_s") or identity.get("oversize_mode") or recipient):
                 merged = dict(header or {})
                 if identity.get("identity_label") and not merged.get("identity_label"):
                     merged["identity_label"] = identity["identity_label"]
@@ -826,6 +826,8 @@ def adapter_class(native):
                     merged["header_mode"] = identity["header_mode"]
                 if identity.get("thinking_card_delay_s"):
                     merged.setdefault("thinking_card_delay_s", identity["thinking_card_delay_s"])
+                if identity.get("oversize_mode"):
+                    merged.setdefault("oversize_mode", identity["oversize_mode"])
                 if identity.get("default_style") and not merged.get("style"):
                     style = identity["default_style"]
                     from .headers import SCENES
@@ -950,7 +952,10 @@ def adapter_class(native):
             if self._moonawn is None or not getattr(event, "message_id", None):
                 return await super()._process_message_background(event, session_key)
             from gateway.platforms.base import _reply_anchor_for_event
-            scope = self._moonawn_scope(event.source, session_key, event.message_id, _reply_anchor_for_event(event))
+            envelope = getattr(getattr(event, "raw_message", None), "event", None)
+            sender_id = getattr(getattr(envelope, "sender", None), "sender_id", None)
+            scope = self._moonawn_scope(event.source, session_key, event.message_id, _reply_anchor_for_event(event),
+                                        sender_open_id=getattr(sender_id, "open_id", None))
             # Slash commands and their approval notices remain native UI. Only
             # model turns need the independent streaming delivery lifecycle.
             command = getattr(event, "get_command", lambda: None)()

@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 
 from .model import Conflict, Event, Identity, Phase, Route, digest
-from .render import (CardBudgetExceeded, body_text, chunks, feishu_card_content_equivalent,
+from .render import (CardBudgetExceeded, body_text, card_chunks, chunks, feishu_card_content_equivalent,
                      feishu_markdown_projection, fingerprint, flow_frame_hash, opening_phrase,
                      public_snapshot, render, structure_fingerprint)
 from .store import Store
@@ -33,9 +33,10 @@ class Engine:
         self.observe = None
         self.trace_for = None
 
-    def _render(self, phase):
+    def _render(self, phase, **part):
         with measure(self.observe, 'card_render'):
-            return render(phase, ripple_key=self.ripple_key, masthead_key=self.masthead_key, galaxy_key=self.galaxy_key)
+            return render(phase, ripple_key=self.ripple_key, masthead_key=self.masthead_key,
+                          galaxy_key=self.galaxy_key, **part)
 
     def accept(self, event: Event) -> Phase:
         key = event.identity.key
@@ -109,7 +110,7 @@ class Engine:
             # content needs neither another GET nor another final-style write.
             # Unknown body or closure still takes the full reconciliation path.
             if p.terminal and p.delivery == 'confirmed' and p.seal == 'closed':
-                if p.mode == 'text':
+                if p.mode in {"text", "cards"}:
                     return p
                 try:
                     if p.last_render_hash == fingerprint(self._render(p)):
@@ -165,6 +166,10 @@ class Engine:
             return p
 
     async def _sync(self, p: Phase):
+        if p.mode == "cards":
+            if p.terminal:
+                await self._cards(p)
+            return
         if p.mode == "text":
             if p.terminal:
                 await self._text(p)
@@ -208,14 +213,19 @@ class Engine:
             if not p.terminal:
                 p.diagnostic = "large_preview_deferred_until_final"
                 return
-            if write_first:
-                return await self._sync(p)  # check the existing card before falling back
             # No pending ambiguous write may be bypassed. A known-card read
-            # above already proved the complete final is absent.
+            # is required before replacing a preview with a text delivery.
             if p.create_attempted and not p.card_id:
                 p.delivery = "unknown"
                 p.diagnostic = "creation_receipt_required"
                 return
+            if p.header.get("oversize_mode") == "split_cards":
+                p.mode = "cards"
+                self.store.save(p)
+                await self._cards(p)
+                return
+            if write_first:
+                return await self._sync(p)  # check the existing card before falling back
             p.mode = "text"
             self.store.save(p)
             await self._text(p)
@@ -479,6 +489,130 @@ class Engine:
             # Closure trouble must not revoke already verified final content
             # or trigger a second copy of that content.
             p.diagnostic = "body_confirmed_close_pending"
+
+    def _part_card(self, p, text, index, total):
+        # Only an existing stream needs a final open frame. New messages
+        # request static cards and still have their closure checked on read.
+        seal = "open" if index == 0 and p.card_id else "closed"
+        frame = replace(p, body=text, mode="card", seal=seal)
+        return self._render(frame, part_index=index + 1, part_total=total)
+
+    def _plan_cards(self, p):
+        # JSON escaping and the final KPI panel also consume the byte budget.
+        # Freeze the numbering only after every frame fits, before any I/O.
+        for limit in (18_000, 9_000, 3_600):
+            texts = card_chunks(p.body, limit)
+            try:
+                cards = [self._part_card(p, text, i, len(texts)) for i, text in enumerate(texts)]
+            except CardBudgetExceeded:
+                continue
+            p.parts = [dict(text=text, attempted=False, card_id="", message_id="",
+                            sequence=0, verified=False, sealed=False) for text in texts]
+            if p.card_id and p.parts:
+                p.parts[0].update(card_id=p.card_id, message_id=p.message_id, sequence=p.sequence)
+            self.store.save(p)
+            return cards
+        raise CardBudgetExceeded("continuation card exceeds project budget")
+
+    async def _write_part(self, p, i, part, card):
+        route = p.identity.route
+        key = f"{p.identity.key}:card:{i}:{p.content_hash}"
+        if part["attempted"]:
+            if part["card_id"]:
+                return Ref(part["card_id"], part["message_id"])
+            recover = getattr(self.transport, "recover_create", None)
+            ref = await recover(route, key) if recover else None
+            if not ref:
+                raise UnknownOutcome("continuation receipt required")
+        else:
+            # A bound, unwritten first part is the original streamed preview.
+            if part["card_id"]:
+                p.sequence += 1
+                part["sequence"] = p.sequence
+            part["attempted"] = True
+            self.store.save(p)
+            try:
+                if part["card_id"]:
+                    ref = Ref(part["card_id"], part["message_id"])
+                    seq = await self.transport.update(route, ref, card, p.sequence)
+                    if isinstance(seq, int) and seq > p.sequence:
+                        part["sequence"] = p.sequence = seq
+                    return ref
+                ref = await self.transport.create(route, card, key)
+            except RateLimited:
+                part["attempted"] = False
+                raise
+        part.update(card_id=ref.card_id, message_id=ref.message_id)
+        if i == 0:
+            p.card_id, p.message_id, p.create_attempted = ref.card_id, ref.message_id, True
+        self.store.save(p)
+        return ref
+
+    async def _cards(self, p: Phase):
+        cards = None
+        if not p.parts:
+            try:
+                cards = self._plan_cards(p)
+            except CardBudgetExceeded:
+                return await self._remaining_text(p, 0)
+        if not p.parts:
+            p.delivery, p.diagnostic = "attention", "no_final_text"
+            return
+        route = p.identity.route
+        for i, part in enumerate(p.parts):
+            if part["verified"] and part["sealed"]:
+                continue
+            try:
+                card = None
+                if not part["attempted"]:
+                    card = cards[i] if cards else self._part_card(p, part["text"], i, len(p.parts))
+                ref = await self._write_part(p, i, part, card)
+            except RateLimited:
+                raise
+            except (Rejected, CardBudgetExceeded):
+                return await self._remaining_text(p, i)
+
+            # A lost create/update/close ACK is reconciled on the same
+            # message. Read failures must never trigger a second delivery.
+            observed = await self.transport.read(route, ref)
+            if not self._verify(p, observed, part["text"]):
+                if i == 0 and not part["verified"] and p.update_attempts < 3:
+                    p.update_attempts += 1
+                    part["attempted"] = False  # retry the in-place update only
+                p.delivery, p.diagnostic = "unknown", "part_readback_mismatch"
+                return
+            part["verified"] = True
+            if not observed.closed:
+                if i == 0:
+                    await self._close(p)
+                    part["sequence"] = p.sequence
+                    if p.seal != "closed":
+                        return
+                else:
+                    part["sequence"] += 1
+                    self.store.save(p)
+                    seq = await self.transport.close(route, ref, part["sequence"])
+                    if isinstance(seq, int) and seq > part["sequence"]:
+                        part["sequence"] = seq
+            part["sealed"] = True
+            self.store.save(p)
+        p.delivery, p.seal = "confirmed", "closed"
+        p.diagnostic = "multi_card_continuation_confirmed"
+        self.store.save(p)
+
+    async def _remaining_text(self, p, index):
+        """Keep the settled card prefix and send only the rejected suffix."""
+        if index:
+            p.preview_retired = True
+            p.seal = "closed"
+            remainder = "".join(part["text"] for part in p.parts[index:])
+            p.parts[index:] = [dict(text=text, attempted=False, message_id="", verified=False)
+                               for text in chunks(remainder)]
+        else:
+            p.parts = []
+        p.mode = "text"
+        self.store.save(p)
+        await self._text(p)
 
     async def _text(self, p: Phase):
         # Retire a partial preview before the complete lossless text is sent.

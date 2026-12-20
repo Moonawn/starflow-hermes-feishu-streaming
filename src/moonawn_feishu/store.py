@@ -87,11 +87,15 @@ class Store:
         for phase in self.all():
             if (phase.terminal and phase.delivery == "confirmed" and phase.seal == "closed"
                     and phase.updated_at < before and not phase.archived):
+                route_key = digest(json.dumps(asdict(phase.identity.route), sort_keys=True))
+                for card_id in [phase.card_id, *(part.get("card_id") for part in phase.parts)]:
+                    if card_id:
+                        card_prefixes.add(f"{route_key}:{card_id}")
                 phase.body, phase.tools, phase.tool_seen, phase.parts = "", {}, {}, []
+                phase.header.pop("recipient_open_id", None)
                 phase.archived = True
                 self.save(phase)
                 phase_keys.add(phase.identity.key)
-                card_prefixes.add(digest(json.dumps(asdict(phase.identity.route), sort_keys=True)) + ":" + phase.card_id)
                 count += 1
         with self._mutex:
             records = self.db.execute("SELECT key,state FROM operations").fetchall()

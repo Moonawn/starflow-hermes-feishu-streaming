@@ -21,10 +21,10 @@ from moonawn_feishu.diagnostics import Diagnostics
 from moonawn_feishu.engine import Engine, STREAM_RENEW_AGE_SECONDS
 from moonawn_feishu.fake_lark import FakeLark
 from moonawn_feishu.feishu_transport import FeishuTransport, HTTPResult, LarkSDKWire
-from moonawn_feishu.identity_profile import resolve_profile_identity, resolve_profile_name
+from moonawn_feishu.identity_profile import resolve_profile_identity, resolve_profile_name, resolve_recipient_identity
 from moonawn_feishu.model import Conflict, Event, Identity, Phase, Route
 from moonawn_feishu.plugin import Dispatch, ManagedConsumer, _dispatch, adapter_class
-from moonawn_feishu.render import render
+from moonawn_feishu.render import CARD_BYTES, CardBudgetExceeded, body_text, card_chunks, render
 from moonawn_feishu.runtime import Runtime
 from moonawn_feishu.store import Store
 from moonawn_feishu.telemetry import TurnTelemetry
@@ -344,6 +344,87 @@ class IdentityAndDelegationTests(unittest.TestCase):
         self.assertIn("飞书卡片连续更新成功。\n下一段提问。", projected)
 
 
+class NativeRecipientTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        class Native:
+            async def _process_message_background(self, event, session_key):
+                return _dispatch.get().scope
+
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.adapter = adapter_class(Native)()
+        self.adapter._moonawn = object()
+        self.adapter._moonawn_home = home
+        self.adapter._moonawn_profile, self.adapter._app_id = "profile", "app"
+        self.enterContext(patch.dict(sys.modules, {
+            "hermes_constants": types.SimpleNamespace(get_hermes_home=lambda: home),
+            "gateway.platforms.base": types.SimpleNamespace(_reply_anchor_for_event=lambda event: event.message_id),
+        }))
+
+    async def test_raw_internal_owner_and_external_source_member(self):
+        ns = types.SimpleNamespace
+        internal, external = "ou" + "_owner123", "ou" + "_member456"
+        self.adapter._admins = {"tenant-1"}
+        raw = ns(event=ns(sender=ns(sender_id=ns(open_id=internal))))
+        for source, envelope, oid, role, color in (
+            (ns(user_id="tenant-1", user_name=None), raw, internal, "Owner", "indigo"),
+            (ns(user_id=external, user_name="用户123456"), None, external, "Member", "neutral"),
+        ):
+            source.chat_id, source.chat_type = "chat", "group"
+            event = ns(source=source, message_id="inbound", raw_message=envelope)
+            scope = await self.adapter._process_message_background(event, "session")
+            self.assertEqual(scope.header["recipient_open_id"], oid)
+            phase = Phase(Identity(scope.route, scope.turn), body="Answer", header={**scope.header, "locale": "en"})
+            card = render(phase)
+            bar = next(e for e in card["body"]["elements"] if e.get("element_id") == "recipient")
+            self.assertEqual(bar["content"], f"<font color='grey'>↳ To</font>  <at id={oid}></at>  "
+                                             f"<text_tag color='{color}'>{role}</text_tag>")
+            self.assertEqual(body_text(card), "Answer")
+            phase.header["locale"] = "zh"
+            label = "主人" if role == "Owner" else "群成员"
+            self.assertIn(f"↳ 回复</font>  <at id={oid}></at>  <text_tag color='{color}'>{label}</text_tag>",
+                          json.dumps(render(phase), ensure_ascii=False))
+
+    def test_recipient_precedence_validation_and_dm_policy(self):
+        oid, raw = "ou" + "_source123", "ou" + "_explicit123"
+        source = types.SimpleNamespace(chat_type="dm", user_id=oid, user_name=None)
+        self.assertEqual(resolve_recipient_identity(source, open_id=raw), {})
+        self.assertEqual(resolve_recipient_identity(source, show_recipient="always")["recipient_open_id"], oid)
+        for chat in ("group", "channel", "thread"):
+            source.chat_type = chat
+            self.assertEqual(resolve_recipient_identity(source, show_recipient="off"), {})
+            info = resolve_recipient_identity(source, open_id=raw, admin_ids={raw})
+            self.assertEqual((info["recipient_open_id"], info["recipient_role"]), (raw, "owner"))
+            self.assertEqual(resolve_recipient_identity(source, open_id=raw + ">")["recipient_open_id"], oid)
+
+        source.user_id = "local"
+        for bad in (oid + "></at><at id=all", oid + "\n", "ou" + "_short", oid + "x" * 64, 123):
+            with self.subTest(bad=bad):
+                rec = resolve_recipient_identity(source, open_id=bad)
+                self.assertNotIn("recipient_open_id", rec)
+                phase = Phase(Identity(Route("app", "bot", "profile", "chat"), "turn"),
+                              header={**rec, "recipient_name": oid, "recipient_open_id": bad, "locale": "en"})
+                content = json.dumps(render(phase))
+                self.assertNotIn("<at ", content)
+                self.assertNotIn("source123", content)
+                self.assertIn("Group Member", content)
+
+    def test_aliases_ignored_and_oversize_mode_persisted_in_scope(self):
+        home = self.adapter._moonawn_home
+        cfg = home / "moonawn-feishu" / "identity.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"recipient_aliases": {"user": "Old alias"}, "oversize_mode": "split_cards"}))
+        identity = resolve_profile_identity("default", home_path=home, env={})
+        self.assertNotIn("recipient_aliases", identity)
+        self.adapter._moonawn_identity = identity
+        source = types.SimpleNamespace(chat_id="chat", chat_type="dm")
+        scope = self.adapter._moonawn_scope(source, "session", "inbound", "")
+        self.assertEqual(scope.header["oversize_mode"], "split_cards")
+        env = {"MOONAWN_FEISHU_OVERSIZE_MODE": "text"}
+        self.assertEqual(resolve_profile_identity("default", home_path=home, env=env)["oversize_mode"], "text")
+        env["MOONAWN_FEISHU_OVERSIZE_MODE"] = "unknown"
+        self.assertNotIn("oversize_mode", resolve_profile_identity("default", home_path=home, env=env))
+
+
 class ThinkingCardTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -546,6 +627,207 @@ class CardKitProtectionsTests(unittest.IsolatedAsyncioTestCase):
         p = await engine.sync(ident.key)
         self.assertEqual(p.diagnostic, "stream_session_reopened_after_200850")
         self.assertNotEqual(p.delivery, "attention")
+
+
+class MultiCardTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "delivery.db"
+        self.fake = FakeLark()
+        self.ident = Identity(Route("app", "bot", "profile", "chat", "thread", "anchor"), "turn")
+        self.now = 100.0
+        self.restart()
+        header = {"oversize_mode": "split_cards", "locale": "en", "style": "starflow", "edition": "veil",
+                  "header_mode": "studio", "gif": "motion", "png": "still"}
+        self.phase = self.engine.accept(Event(self.ident, "begin", 0, "begin", data={"header": header}))
+        self.phase.metrics = {"iteration": 2, "elapsed_s": 90, "request_context": {"input": 400, "limit": 4096},
+                              "usage": {"input": 400, "output": 120, "cache_read": 200}}
+        self.text = "甲" * 6000 + "乙" * 5000
+
+    def restart(self):
+        if hasattr(self, "store"):
+            self.store.close()
+        self.store = Store(self.path)
+        self.addCleanup(self.store.close)
+        self.engine = Engine(self.store, self.fake, clock=lambda: self.now)
+
+    async def send(self, kind=None, text=""):
+        if kind:
+            self.engine.accept(Event(self.ident, kind, 1 if kind == "snapshot" else 2, kind, text))
+        return await self.engine.sync(self.ident.key)
+
+    def assert_series(self, p, text):
+        self.assertEqual((p.mode, p.delivery, p.seal), ("cards", "confirmed", "closed"))
+        self.assertEqual(p.diagnostic, "multi_card_continuation_confirmed")
+        self.assertTrue(all(part["verified"] and part["sealed"] for part in p.parts))
+        self.assertEqual([part["card_id"] for part in p.parts], list(self.fake.cards))
+        self.assertEqual("".join(part["text"] for part in p.parts), text)
+        self.assertEqual("".join(body_text(c["card"]) for c in self.fake.cards.values()), text)
+        self.assertTrue(all(c["closed"] for c in self.fake.cards.values()))
+        self.assertEqual(self.fake.counts["send_text"], 0)
+        for c in self.fake.cards.values():
+            self.assertLessEqual(len(json.dumps(c["card"], ensure_ascii=False).encode()), CARD_BYTES)
+
+    def test_card_chunks_preserve_fences_tables_headings_and_utf8(self):
+        fence = "~~~~python\r\nprint('甲')\r\n\r\nprint('乙')\r\n~~~~\r\n"
+        table = "| 项目 | 数 |\n| --- | --- |\n| 甲 | 1 |\n"
+        heading = "## 后续\n下一段正文\n"
+        text = "首段" * 9 + "\r\n\r\n" + fence + table + heading + "尾段😀" * 40
+        parts = card_chunks(text, 64)
+        self.assertEqual(parts[0], "首段" * 9 + "\r\n\r\n")
+        for block in (fence, table, heading):
+            self.assertTrue(any(block in part for part in parts))
+        for size in (4, 7, 19, 64, 101, 18_000):
+            parts = card_chunks(text, size)
+            self.assertEqual("".join(parts), text)
+            self.assertTrue(all(0 < len(part.encode()) <= size for part in parts))
+            self.assertFalse(any(a.endswith("\r") and b.startswith("\n") for a, b in zip(parts, parts[1:])))
+        self.assertEqual(card_chunks(""), [])
+        for size in (0, 3):
+            with self.assertRaises(ValueError):
+                card_chunks("😀", size)
+
+    async def test_live_card_reused_for_first_part_and_kpis_only_on_last(self):
+        live = await self.send("snapshot", "甲" * 400)
+        original = live.card_id, live.message_id, live.sequence
+        text = self.text + "丙" * 3000
+        p = await self.send("final", text)
+        self.assert_series(p, text)
+        self.assertEqual((p.card_id, p.message_id), original[:2])
+        self.assertEqual(p.sequence, original[2] + 2)
+        self.assertEqual(p.parts[0]["sequence"], p.sequence)
+        self.assertEqual(len(p.parts), 3)
+        self.assertEqual([v for op, _, v in self.fake.history if op == "update"], [p.parts[0]["text"]])
+        for i, entry in enumerate(self.fake.cards.values(), 1):
+            elements = entry["card"]["body"]["elements"]
+            status = json.dumps(elements[0], ensure_ascii=False)
+            self.assertIn(f"Part {i}/3", status)
+            self.assertIn("still", status)
+            self.assertNotIn("motion", status)
+            if i < 3:
+                self.assertNotIn("Done", status)
+                self.assertEqual(elements[-1]["tag"], "markdown")
+                self.assertIn(f"Continued below ↓ · Part {i}/3", elements[-1]["content"])
+            else:
+                self.assertIn("✓ Done", status)
+                self.assertEqual(elements[-1]["tag"], "collapsible_panel")
+                for label in ("CONTEXT", "CACHE", "TOKENS"):
+                    self.assertIn(label, json.dumps(elements[-1]))
+        self.assertTrue(self.engine.confirmed(self.ident, text))
+        counts = self.fake.counts.copy()
+        self.restart()
+        await self.send()
+        self.assertEqual(self.fake.counts, counts)
+
+    async def test_restart_after_first_seal_creates_only_remaining_card(self):
+        await self.send("snapshot", "preview")
+        self.fake.fail_next("create", "rate_limit")
+        p = await self.send("final", self.text)
+        self.assertNotEqual(p.delivery, "confirmed")
+        self.assertTrue(p.parts[0]["verified"] and p.parts[0]["sealed"])
+        self.assertFalse(p.parts[1]["attempted"])
+        first_history = list(self.fake.history)
+        self.restart()
+        self.now += 3
+        p = await self.send()
+        self.assert_series(p, self.text)
+        self.assertEqual([op for op, _, _ in self.fake.history[len(first_history):]], ["create", "close"])
+        self.assertIn(f"{self.ident.key}:card:1:{p.content_hash}", self.fake.requests)
+
+    async def test_lost_preview_update_or_close_ack_is_reconciled_before_continuing(self):
+        await self.send("snapshot", "preview")
+        self.fake.fail_next("update", "lost_ack")
+        p = await self.send("final", self.text)
+        self.assertEqual((p.delivery, len(self.fake.cards)), ("unknown", 1))
+        self.restart()
+        self.fake.fail_next("close", "lost_ack")
+        p = await self.send()
+        self.assertNotEqual(p.delivery, "confirmed")
+        self.assertFalse(p.parts[0]["sealed"])
+        self.restart()
+        self.assert_series(await self.send(), self.text)
+        self.assertEqual(self.fake.counts["update"], 1)
+        self.assertEqual(self.fake.counts["close"], 2)
+
+    async def test_direct_create_lost_ack_requires_receipt_and_never_resends(self):
+        self.fake.fail_next("create", "lost_ack")
+        p = await self.send("final", self.text)
+        key = f"{self.ident.key}:card:0:{p.content_hash}"
+        self.assertIn(key, self.fake.requests)
+        self.restart()
+        self.assertEqual((await self.send()).delivery, "unknown")
+        self.assertEqual(self.fake.counts["create"], 1)
+        self.fake.recover_create = AsyncMock(return_value=self.fake.requests[key])
+        self.assert_series(await self.send(), self.text)
+        self.fake.recover_create.assert_awaited_once_with(self.ident.route, key)
+
+    async def test_continuation_lost_send_ack_uses_durable_outbox_and_compacts(self):
+        from test_transport import DocumentedAPI
+        wire = DocumentedAPI(self.ident.route)
+        def bind():
+            self.engine.transport = FeishuTransport(self.store, wire, tenant="app", bot="bot",
+                                                    profile="profile", send_interval=0)
+        bind()
+        await self.send("snapshot", "preview")
+        wire.fail("send", "lost_ack")
+        p = await self.send("final", self.text)
+        self.assertEqual(p.delivery, "unknown")
+        self.assertTrue(p.parts[1]["attempted"])
+        self.assertFalse(p.parts[1]["card_id"])
+        self.restart()
+        bind()
+        p = await self.send()
+        self.assertEqual((p.delivery, p.seal, len(wire.messages), len(wire.cards)), ("confirmed", "closed", 2, 2))
+        self.assertEqual("".join(body_text(c["card"]) for c in wire.cards.values()), self.text)
+        self.assertTrue(all(c["card"]["config"]["streaming_mode"] is False for c in wire.cards.values()))
+        self.assertEqual(self.store.compact(before=p.updated_at + 1), 1)
+        self.restart()
+        count = len(wire.requests)
+        bind()
+        p = await self.send()
+        self.assertTrue(p.archived and not p.parts and not p.body)
+        self.assertTrue(self.engine.confirmed(self.ident, self.text))
+        self.assertEqual(len(wire.requests), count)
+
+    async def test_rejected_continuation_sends_only_unverified_suffix_as_text(self):
+        await self.send("snapshot", "preview")
+        self.fake.fail_next("create", "reject")
+        p = await self.send("final", self.text)
+        self.assertEqual((p.delivery, p.mode, p.seal), ("confirmed", "text", "closed"))
+        first = body_text(self.fake.cards[p.card_id]["card"])
+        self.assertEqual(first, self.text[:6000])
+        self.assertEqual(first + "".join(m["text"] for m in self.fake.messages.values()), self.text)
+        self.restart()
+        counts = self.fake.counts.copy()
+        await self.send()
+        self.assertEqual(self.fake.counts, counts)
+
+    async def test_wrong_readback_stops_series_without_claiming_delivery(self):
+        self.fake.fail_next("read", "wrong_body")
+        p = await self.send("final", self.text)
+        self.assertEqual((p.delivery, len(self.fake.cards)), ("unknown", 1))
+        self.assertFalse(self.engine.confirmed(self.ident, self.text))
+        self.assertFalse(p.parts[0]["verified"])
+        self.assertFalse(self.fake.messages)
+        self.assert_series(await self.send(), self.text)
+
+    async def test_budget_preflight_handles_escaped_content_or_falls_back_losslessly(self):
+        text = '"\\' * 12_000
+        self.assert_series(await self.send("final", text), text)
+        self.assertGreater(len(self.phase.parts), 2)
+
+    async def test_indivisible_card_budget_failure_uses_verified_text(self):
+        with patch.object(self.engine, "_part_card", side_effect=CardBudgetExceeded):
+            p = await self.send("final", self.text)
+        self.assertEqual((p.mode, p.delivery, p.seal), ("text", "confirmed", "closed"))
+        self.assertEqual("".join(m["text"] for m in self.fake.messages.values()), self.text)
+
+    async def test_legacy_default_uses_text_even_after_a_preview(self):
+        self.phase.header.pop("oversize_mode")
+        await self.send("snapshot", "preview")
+        p = await self.send("final", self.text)
+        self.assertEqual(p.mode, "text")
+        self.assertEqual(body_text(self.fake.cards[p.card_id]["card"]), "Full reply sent as text.")
+        self.assertEqual("".join(m["text"] for m in self.fake.messages.values()), self.text)
 
 
 class TailLatencyAndStoreTests(unittest.IsolatedAsyncioTestCase):
@@ -811,11 +1093,8 @@ class StreamResilienceRegressionTests(unittest.TestCase):
         self.assertEqual(dm_rec, {})
         # Raw platform IDs are stripped (never leaked), while group member role is still attributed
         self.assertEqual(raw_rec, {"recipient_name": "", "recipient_role": "member", "chat_type": "group"})
-        # Optional local alias maps external user IDs cleanly without network lookups
-        aliased = resolve_recipient_identity(
-            raw_id_src, admin_ids={"admin-1"}, show_recipient="group", aliases={"user-3": "Partner"}
-        )
-        self.assertEqual(aliased, {"recipient_name": "Partner", "recipient_role": "member", "chat_type": "group"})
+        oid = "ou" + "_partner999"
+        self.assertEqual(resolve_recipient_identity(raw_id_src, open_id=oid), {**raw_rec, "recipient_open_id": oid})
 
         # Render child card in group chat replying to owner: header has Subagent tag,
         # recipient element is separate from answer, and body_text stays 100% pure.
