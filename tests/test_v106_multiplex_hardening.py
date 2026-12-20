@@ -1099,6 +1099,33 @@ class StreamResilienceRegressionTests(unittest.TestCase):
         self.assertNotIn("外套", diag)
         self.assertNotIn("视觉为主", diag)
 
+    def test_studio_readback_accepts_empty_table_cell_padding_and_bold_blank_line_shifts(self):
+        from moonawn_feishu.render import feishu_card_content_equivalent
+        expected = (
+            "| 内容类型 | 数量 | 定位 | 目的 |\n"
+            "|---|---:|---|---|\n"
+            "| 创意内容 | 5条 | 差异化 | 破圈 |\n"
+            "| **合计** | **16条** | | |\n\n"
+            "我甚至建议前期把这一组叫作：\n\n"
+            "**《千禧的上海穿搭日常》**\n\n"
+            "不一定作为对外栏目名。"
+        )
+        # Feishu CardKit serializes empty cells as "|  |  |" and collapses blank
+        # lines around standalone bold lines while keeping every char verbatim.
+        observed = (
+            "| 内容类型 | 数量 | 定位 | 目的 |\n"
+            "| -------- | -------- | -------- | -------- |\n"
+            "| 创意内容 | 5条 | 差异化 | 破圈 |\n"
+            "| **合计** | **16条** |  |  |\n"
+            "我甚至建议前期把这一组叫作：\n"
+            "**《千禧的上海穿搭日常》**\n"
+            "不一定作为对外栏目名。"
+        )
+        self.assertTrue(feishu_card_content_equivalent(observed, expected, allow_layout_whitespace=True))
+        # Even in Studio mode, any single mutated digit/char or dropped text MUST fail!
+        self.assertFalse(feishu_card_content_equivalent(observed.replace("16条", "15条"), expected, allow_layout_whitespace=True))
+        self.assertFalse(feishu_card_content_equivalent(observed.replace("不一定作为对外栏目名。", ""), expected, allow_layout_whitespace=True))
+
     def test_synthetic_non_feishu_reply_to_is_sanitized_on_native_send_only(self):
         from moonawn_feishu.plugin import _is_synthetic_reply_id, adapter_class
 

@@ -85,7 +85,11 @@ class Engine:
             return True
         if observation.projection == "feishu_card" and (
                 observation.body == feishu_markdown_projection(text)
-                or feishu_card_content_equivalent(observation.body, text)):
+                or feishu_card_content_equivalent(
+                    observation.body,
+                    text,
+                    allow_layout_whitespace=(p.header.get("header_mode") == "studio"),
+                )):
             p.diagnostic = "markdown_projection_verified"
             return True
         if observation.projection == "feishu_card":

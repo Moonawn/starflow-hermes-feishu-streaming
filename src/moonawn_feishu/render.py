@@ -1399,7 +1399,9 @@ def _canonical_feishu_prose_lines(
                 norm.append("| " + " | ".join("---" for _ in cells) + " |")
                 block_flags.append(True)
                 continue
-            norm.append(line)
+            # Normalize outer padding inside pipe-table cells (e.g. empty cells
+            # "| | |" vs "|  |  |") while keeping every cell's exact content verbatim.
+            norm.append("| " + " | ".join(cells) + " |")
             block_flags.append(True)
             continue
         is_block = _is_md_block_line(line)
@@ -1441,13 +1443,33 @@ def _canonical_feishu_prose_lines(
     return out
 
 
-def feishu_card_content_equivalent(observed: str, expected: str) -> bool:
+def _canonical_prose_nonws(part: str, *, strip_blockquote_prefix: bool = False) -> str:
+    """Extract exact non-whitespace prose characters after lossless Feishu AST normalization.
+
+    Preserves 100% of every word, CJK character, digit, URL, punctuation, and
+    table cell value in exact order; ignores only blank-line/whitespace layout
+    shifts, <hr><->---, table delimiter dash expansion, and blockquote markers.
+    """
+    lines = _canonical_feishu_prose_lines(part, strip_blockquote_prefix=strip_blockquote_prefix)
+    return "".join("".join(line.split()) for line in lines if line)
+
+
+def feishu_card_content_equivalent(
+    observed: str,
+    expected: str,
+    *,
+    allow_layout_whitespace: bool = False,
+) -> bool:
     """Verify lossless content equivalence under Feishu user_card_content AST round-trips.
 
     Code blocks must match 100% verbatim (allowing only Feishu's known code-body
     newline doubling). Prose blocks must preserve every single non-empty line's
     exact characters in order, ignoring only Feishu's blank-line / <hr> / table-rule
-    serialization differences. Any truncated, dropped or mutated character fails.
+    serialization differences. When ``allow_layout_whitespace=True`` (used by Studio
+    cards), arbitrary prose blank-line/spacing shifts by Feishu's AST serializer are
+    also accepted PROVIDED every single non-whitespace character, table cell, URL,
+    and code block still matches 100% verbatim in exact order. Any truncated,
+    dropped or mutated character always fails.
     """
     if not observed or not expected:
         return False
@@ -1487,7 +1509,8 @@ def feishu_card_content_equivalent(observed: str, expected: str) -> bool:
             continue
         # Feishu CardKit 2.0 user_card_content may strip or unwrap leading ">"
         # blockquote markers while keeping every word of the quoted text verbatim.
-        if _BLOCKQUOTE_LEAD.search(ep):
+        has_bq = bool(_BLOCKQUOTE_LEAD.search(ep))
+        if has_bq:
             quoted_bodies = frozenset(
                 _BLOCKQUOTE_LEAD.sub("", raw.rstrip(), count=1)
                 for raw in ep.splitlines()
@@ -1495,6 +1518,9 @@ def feishu_card_content_equivalent(observed: str, expected: str) -> bool:
             )
             if (_canonical_feishu_prose_lines(op, strip_blockquote_prefix=True, known_block_lines=quoted_bodies)
                     == _canonical_feishu_prose_lines(ep, strip_blockquote_prefix=True, known_block_lines=quoted_bodies)):
+                continue
+        if allow_layout_whitespace:
+            if _canonical_prose_nonws(op, strip_blockquote_prefix=has_bq) == _canonical_prose_nonws(ep, strip_blockquote_prefix=has_bq):
                 continue
         return False
     return True
