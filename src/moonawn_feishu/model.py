@@ -87,6 +87,10 @@ class Phase:
     delivery: str = "pending"
     seal: str = "open"
     mode: str = "card"
+    # Never infer an acknowledged final from a legacy preview cache.
+    final_ack_hash: str = ""
+    kept_projection_hash: str = ""
+    attention_close_attempts: int = 0
     last_render_hash: str = ""
     last_structure_hash: str = ""
     update_attempts: int = 0
@@ -102,6 +106,13 @@ class Phase:
     header_layout: int = 6
     # Only bounded ephemeral replay protection; final state is durably frozen.
     seen: OrderedDict = field(default_factory=OrderedDict, repr=False)
+
+    @property
+    def needs_attention_close(self) -> bool:
+        return bool(self.delivery == "attention" and self.card_id and self.seal != "closed"
+                    and self.attention_close_attempts < 3
+                    and (self.diagnostic.startswith("unverifiable_card_kept:")
+                         or self.diagnostic in {"text_rejected", "text_readback_mismatch"}))
 
     @property
     def native_flow(self) -> bool:

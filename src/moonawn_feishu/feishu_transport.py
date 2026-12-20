@@ -16,7 +16,7 @@ from urllib.parse import quote
 import uuid
 
 from .model import Conflict, Route, digest
-from .render import body_text
+from .render import body_text, fingerprint, feishu_card_content_equivalent
 from .store import Store
 from .diagnostics import measure
 from .transport import (Observation, RateLimited, Ref, Rejected, SequenceConflict,
@@ -108,7 +108,12 @@ class LarkSDKWire:
         if body is not None:
             builder = builder.body(body)
         raw = await self._call(self._execute, builder.build())
-        data = json.loads(raw.content)
+        try:
+            data = json.loads(raw.content)
+        except (TypeError, ValueError):
+            if raw.status_code not in (404, 405) or not path.endswith("/settings"):
+                raise
+            data = {}
         return HTTPResult(raw.status_code, data, dict(raw.headers or {}))
 
     async def upload_image(self, data):
@@ -162,7 +167,11 @@ class FeishuTransport:
         except Exception as exc:
             # Never include SDK exceptions: they can contain URLs, content or credentials.
             raise UnknownOutcome("transport interrupted; reconcile receipt") from None
+        missing_settings = (method == "PATCH" and path.endswith("/settings")
+                            and response.status in (404, 405))
         if not isinstance(response.data, dict) or type(response.data.get("code")) is not int:
+            if missing_settings:
+                raise _SettingsNotFound("settings endpoint unavailable")
             raise UnknownOutcome("unrecognized API envelope")
         code = response.data["code"]
         # Numeric diagnostics only: never log content, URLs, IDs or credentials.
@@ -201,12 +210,14 @@ class FeishuTransport:
             230019, 230022, 230027, 230028, 230035, 230038, 230050, 230110,
         }:
             raise Unavailable("message, destination or permission unavailable")
+        if missing_settings:
+            raise _SettingsNotFound("settings endpoint unavailable")
         if response.status == 404:
-            if method == "PATCH" and path.endswith("/settings"):
-                raise _SettingsNotFound("settings endpoint unavailable")
             raise Unavailable("message or destination unavailable")
         if code != 0 or not 200 <= response.status < 300:
             raise Rejected(f"API rejected operation ({code})")
+        if response.status != 200 and path.startswith("/open-apis/cardkit/"):
+            raise UnknownOutcome("card operation lacks a final acknowledgement")
         data = response.data.get("data", {})
         if not isinstance(data, dict):
             raise UnknownOutcome("invalid response data")
@@ -305,7 +316,7 @@ class FeishuTransport:
         if not isinstance(card_id, str) or not card_id:
             raise UnknownOutcome("entity ACK omitted card ID")
         message_id = await self._send(route, "interactive", {"type": "card", "data": {"card_id": card_id}}, request_key + ":message")
-        return Ref(card_id, message_id)
+        return Ref(card_id, message_id, fingerprint(json.loads(payload["data"])))
 
     async def create_topic(self, route, title, key):
         """Two idempotent IM sends; the server supplies the actual thread ID."""
@@ -333,7 +344,7 @@ class FeishuTransport:
             raise Conflict("entity identity mismatch")
         card_id = entity["data"]["card_id"]
         mid = await self._send(route, "interactive", {"type": "card", "data": {"card_id": card_id}}, request_key + ":message")
-        return Ref(card_id, mid)
+        return Ref(card_id, mid, fingerprint(json.loads(entity["request"]["body"]["data"])))
 
     async def _card_write(self, route, ref, sequence, suffix, method, payload, *, max_seq_heal=3):
         if not 0 < sequence < 2**31:
@@ -377,11 +388,20 @@ class FeishuTransport:
         except _SettingsNotFound:
             if card is None:
                 raise
-            # Some Lark clusters return HTTP 404 on /settings; seal via full card PUT instead.
+            # A full PUT can change content. Verify the new frame and explicit
+            # closure independently, ignoring any historical local seal.
             closed_card = json.loads(json.dumps(card, ensure_ascii=False))
             closed_card.setdefault("config", {})["streaming_mode"] = False
             seq = await self._card_write(route, ref, sequence + 1, "", "PUT",
                                          {"card": {"type": "card_json", "data": json.dumps(closed_card, ensure_ascii=False)}})
+            observed = await self._read_card(route, ref, allow_cached_seal=False)
+            expected = body_text(closed_card)
+            # The exact same projection of the same acknowledged Studio frame
+            # can prove closure without upgrading a review-only delivery.
+            unchanged = ref.kept_projection_hash == digest(fingerprint(closed_card) + observed.body)
+            if not observed.closed or (observed.body != expected and not unchanged and not
+                    feishu_card_content_equivalent(observed.body, expected, allow_layout_whitespace=True)):
+                raise UnknownOutcome("static card seal not verified")
         self.store.save_operation("sealed:" + ref.card_id, {"route": asdict(route), "message_id": ref.message_id})
         return seq
 
@@ -410,6 +430,9 @@ class FeishuTransport:
         return item, body
 
     async def read(self, route, ref):
+        return await self._read_card(route, ref, allow_cached_seal=True)
+
+    async def _read_card(self, route, ref, *, allow_cached_seal):
         item, card = await self._message(route, ref.message_id)
         if item.get("msg_type") != "interactive" or not isinstance(card, dict):
             raise UnknownOutcome("unexpected card representation")
@@ -419,13 +442,14 @@ class FeishuTransport:
         elements = body["elements"]
         if any(not isinstance(e, dict) for e in elements):
             raise UnknownOutcome("invalid card elements")
-        answers = [e for e in elements if e.get("element_id") == "answer" and e.get("tag") == "markdown"]
+        answers = [e for e in elements if e.get("element_id") == "answer"]
         # Empty cards are permitted only when their full schema is available.
-        if card.get("schema") != "2.0" or len(answers) > 1 or any(not isinstance(e.get("content"), str) for e in answers):
+        if card.get("schema") != "2.0" or len(answers) > 1 or any(
+                e.get("tag") != "markdown" or not isinstance(e.get("content"), str) for e in answers):
             raise UnknownOutcome("card body projection unavailable; exact readback required")
         streaming = card["config"].get("streaming_mode")
         closed = streaming is False
-        if streaming is None:
+        if streaming is None and allow_cached_seal:
             sealed = self.store.operation("sealed:" + ref.card_id)
             closed = bool(sealed and sealed.get("route") == asdict(route)
                           and sealed.get("message_id") == ref.message_id)

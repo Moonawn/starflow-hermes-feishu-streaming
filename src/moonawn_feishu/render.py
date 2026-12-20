@@ -1223,7 +1223,13 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
 
 
 def body_text(card: dict) -> str:
-    return next((e["content"] for e in card.get("body", {}).get("elements", []) if e.get("element_id") == "answer"), "")
+    body = card.get("body")
+    elements = body.get("elements") if isinstance(body, dict) else None
+    if not isinstance(elements, list):
+        return ""
+    return next((e["content"] for e in elements if isinstance(e, dict)
+                 and e.get("element_id") == "answer" and e.get("tag") == "markdown"
+                 and isinstance(e.get("content"), str)), "")
 
 
 def opening_phrase(text, *, formatted=False):
@@ -1446,9 +1452,12 @@ def _canonical_feishu_prose_lines(
 
 
 _INLINE_CODE_RE = re.compile(r"(`+)([^`]+?)\1")
-_HTML_LINK_RE = re.compile(r"""<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>(.*?)</a>""", re.IGNORECASE | re.DOTALL)
-_MD_LINK_RE = re.compile(r'\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)')
-_AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
+_HTML_LINK_RE = re.compile(
+    r"""<a\b(?:[^>"']|"[^"]*"|'[^']*')*?\s+href\s*=\s*(["'])(.*?)\1[^>]*>(.*?)</a>""",
+    re.IGNORECASE | re.DOTALL)
+_MD_LINK_RE = re.compile(r"""\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\)""")
+_URL_TOKEN = re.compile(r"""<(https?://[^<>\x01\s]+)>|https?://[^\s\x01<>"'`|，。；：！？、（）【】《》“”‘’\u3400-\u9fff]+""", re.I)
+_URL_AMP = re.compile(r"&(?:amp|#0*38|#x0*26);", re.I)
 _HTML_STYLE_TAG_RE = re.compile(r"</?(?:b|strong|i|em|s|del)>", re.IGNORECASE)
 _ESC_PUNCT_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|>~])")
 _ITALIC_STAR_RE = re.compile(r"(?<!\w)\*([^\s*](?:[^*]*[^\s*])?)\*(?!\w)")
@@ -1456,75 +1465,113 @@ _ITALIC_STAR_RE = re.compile(r"(?<!\w)\*([^\s*](?:[^*]*[^\s*])?)\*(?!\w)")
 
 def _strip_inline_md_style(text: str) -> str:
     text = _HTML_STYLE_TAG_RE.sub("", text)
-    text = text.replace("**", "").replace("__", "").replace("~~", "")
+    text = re.sub(r"(\*\*|__|~~)(?!\s)(.+?)(?<!\s)\1", r"\2", text)
     return _ITALIC_STAR_RE.sub(r"\1", text)
 
 
-def _canonical_prose_semantic(part: str, *, strip_blockquote_prefix: bool = False) -> str:
-    """Extract lossless semantic prose tokens invariant to Feishu CardKit 2.0 AST rewrites.
+def _spacing(text: str) -> str:
+    """Preserve ASCII word boundaries, including across line breaks."""
+    text = " ".join(text.split())
+    return re.sub(r"(?<![A-Za-z0-9]) | (?![A-Za-z0-9])", "", text)
 
-    Preserves 100% of every word, CJK character, digit, exact inline code span,
-    exact table cell value, and both visible label and exact URL of every link in
-    order. Ignores only pure Markdown/HTML formatting serialization differences
-    such as ``**[label](url)**`` <-> ``[**label**](url)`` <-> ``<a href="url">label</a>``,
-    bullet/emphasis delimiter variants, HTML entity escaping, backslash punctuation
-    escapes, table rule padding, ``<hr>`` <-> ``---``, and blank-line shifts.
-    """
+
+def _url_value(url: str) -> str:
+    return _URL_AMP.sub("&", url.strip())
+
+
+def _link_tokens(text: str):
+    """One pass per syntax, shielding extracted destinations from subsequent passes."""
+    links = []
+
+    def stash(label, url):
+        url = _url_value(url)
+        label = _HTML_STYLE_TAG_RE.sub("", label).strip()
+        while label and _url_value(label) != url:
+            for marker in ("**", "__", "~~", "*"):
+                if len(label) > 2 * len(marker) and label.startswith(marker) and label.endswith(marker):
+                    label = label[len(marker):-len(marker)].strip()
+                    break
+            else:
+                break
+        suffix = ""
+        if label and _url_value(label).rstrip(".,;:!?，。；！？") == url:
+            suffix = label[len(label.rstrip(".,;:!?，。；！？")):]
+            label = ""
+        elif _url_value(label) == url:
+            label = ""
+        links.append((label, url))
+        return f"\x01LINK{len(links)-1}\x01" + suffix
+
+    def bare(m):
+        if m[1]:
+            return stash("", m[1])
+        raw = m[0]
+        url = raw.rstrip(".,;:!?")
+        for left, right in (("(", ")"), ("[", "]"), ("{", "}")):
+            extra = url.count(right) - url.count(left)
+            if extra > 0:
+                url = url[:len(url) - min(extra, len(url) - len(url.rstrip(right)))]
+        for marker in ("**", "__", "~~", "*"):
+            if url.endswith(marker) and m.string.endswith(marker, 0, m.start()):
+                url = url[:-len(marker)]
+                break
+        return stash("", url) + raw[len(url):]
+
+    text = _HTML_LINK_RE.sub(lambda m: stash(m[3], m[2]), text)
+    text = _MD_LINK_RE.sub(lambda m: stash(m[1], m[2]), text)
+    text = _URL_TOKEN.sub(bare, text)
+    return text, links
+
+
+def _readback_urls(text: str) -> list[str]:
+    work, links = _link_tokens(text)
+    urls = []
+    for index in re.findall(r"\x01LINK(\d+)\x01", work):
+        if len(index) > 8 or int(index) >= len(links):
+            continue
+        label, url = links[int(index)]
+        urls.extend(_url_value(m[1] or m[0]) for m in _URL_TOKEN.finditer(label))
+        urls.append(url)
+    return urls
+
+
+def _canonical_prose_semantic(part: str, *, strip_blockquote_prefix: bool = False) -> str:
+    """Retain exact code, ordered link destinations and table delimiters."""
     lines = _canonical_feishu_prose_lines(part, strip_blockquote_prefix=strip_blockquote_prefix)
-    out: list[str] = []
+    out = []
     for line in lines:
         if not line:
             continue
-        code_spans: list[str] = []
+        spans = []
 
-        def _stash_code(m: re.Match[str]) -> str:
-            idx = len(code_spans)
-            code_spans.append(m.group(0))
-            return f"\x01CODE{idx}\x01"
+        def stash_code(m):
+            spans.append(m[0])
+            return f"\x01CODE{len(spans)-1}\x01"
 
-        links: list[str] = []
-
-        def stash_link(label: str, url: str) -> str:
-            url = "".join(unescape(url).split())
-            label = unescape(label)
-            if label != url:
-                label = "".join(_strip_inline_md_style(_ESC_PUNCT_RE.sub(r"\1", label)).split())
-            links.append(url if not label or label == url else f"{label}\x00{url}")
-            return f"\x01LINK{len(links) - 1}\x01"
-
-        work = _INLINE_CODE_RE.sub(_stash_code, line)
-        work = _HTML_LINK_RE.sub(lambda m: stash_link(m[2], m[1]), work)
-        work = _MD_LINK_RE.sub(lambda m: stash_link(m[1], m[2]), work)
-        work = _AUTOLINK_RE.sub(lambda m: stash_link("", m[1]), work)
-        work = _URL_TOKEN.sub(lambda m: stash_link("", m[1] or m[0]), work)
-        work = re.sub(r"^[ \t]*[-+*][ \t]+", "- ", work)
+        work, links = _link_tokens(_INLINE_CODE_RE.sub(stash_code, line))
+        work = re.sub(r"^[ \t]*[-+*][ \t]+(?=[^\d\s])", "- ", work)
         work = re.sub(r"^[ \t]*(\d+)[.)][ \t]+", r"\1. ", work)
-        work = _ESC_PUNCT_RE.sub(r"\1", unescape(work))
-        work = _strip_inline_md_style(work)
-        work = "".join(work.split())
-        for idx, link in enumerate(links):
-            work = work.replace(f"\x01LINK{idx}\x01", link)
-        if code_spans:
-            for idx, raw_code in enumerate(code_spans):
-                work = work.replace(f"\x01CODE{idx}\x01", raw_code)
+        work = _strip_inline_md_style(_ESC_PUNCT_RE.sub(r"\1", unescape(work)))
+        work = _spacing(work)
+        for idx, (label, url) in enumerate(links):
+            label = _spacing(_strip_inline_md_style(_ESC_PUNCT_RE.sub(r"\1", unescape(label))))
+            token = f"{label}\x00{url}" if label else url
+            work = work.replace(f"\x01LINK{idx}\x01", token)
+        for idx, code in enumerate(spans):
+            work = work.replace(f"\x01CODE{idx}\x01", code)
         out.append(work)
-    return "".join(out)
+    return "\n".join(out)
 
 
 def _canonical_prose_nonws(part: str, *, strip_blockquote_prefix: bool = False) -> str:
-    """Extract exact non-whitespace prose characters after lossless Feishu AST normalization.
-
-    Preserves 100% of every word, CJK character, digit, URL, punctuation, and
-    table cell value in exact order; ignores only blank-line/whitespace layout
-    shifts, <hr><->---, table delimiter dash expansion, and blockquote markers.
-    """
     lines = _canonical_feishu_prose_lines(part, strip_blockquote_prefix=strip_blockquote_prefix)
-    return "".join("".join(line.split()) for line in lines if line)
+    return _spacing("\n".join(lines))
 
 
 class ReadbackVerdict(str, Enum):
     VERIFIED = "verified"
     PROJECTION_UNCERTAIN = "projection_uncertain"
+    UNVERIFIABLE = "unverifiable"
     MISMATCH = "mismatch"
 
 
@@ -1537,39 +1584,10 @@ class ReadbackResult:
 
 # Adjacent projected blocks can share a line (closing and opening runs touch).
 _READBACK_FENCE = re.compile(r"(`{3,}+|~{3,}+)([^`~\r\n]*)\r?\n([\s\S]*?)\1")
-_URL_TOKEN = re.compile(r"""<(https?://[^<>\x01]+)>|https?://[^\s\x01<>"'`|，。；！？、（）]+""", re.I)
 _RETIREMENT_NOTICES = {
     "Full reply sent as text.", "Partial reply sent as text.",
     "完整答复改用分段文本发送。", "已生成的部分改用文本发送。",
 }
-
-
-def _readback_urls(text: str) -> list[str]:
-    """Keep ordered destinations, including duplicates. Never use substring matching."""
-    urls = []
-
-    def destination(label: str, url: str) -> str:
-        # An autolink may repeat its destination as the visible label. Keep
-        # distinct URLs in labels so a destination cannot hide their loss.
-        visible = "" if unescape(label) == unescape(url) else label
-        return f" {visible} <{url}> "
-
-    # Explicit destinations have unambiguous boundaries. Strip sentence
-    # punctuation only from bare URLs, never from the href itself.
-    text = _HTML_LINK_RE.sub(lambda m: destination(m[2], m[1]), text)
-    text = _MD_LINK_RE.sub(lambda m: destination(m[1], m[2]), text)
-    for match in _URL_TOKEN.finditer(text):
-        if match[1]:
-            urls.append("".join(unescape(match[1]).split()))
-            continue
-        url = unescape(match[0]).rstrip(".,;:!?")
-        for left, right in (("(", ")"), ("[", "]"), ("{", "}")):
-            extra = url.count(right) - url.count(left)
-            if extra > 0:
-                trailing = len(url) - len(url.rstrip(right))
-                url = url[:len(url) - min(extra, trailing)]
-        urls.append(url)
-    return urls
 
 
 def _prose_branch(op: str, ep: str, studio: bool) -> str:
@@ -1620,30 +1638,85 @@ def _compare_blocks(observed, expected, obs, exp, studio):
     return True, levels[level]
 
 
+_TEXT_FENCES = {"", "text", "txt", "plain", "ascii", "diagram", "plaintext"}
+_NUMBER = re.compile(r"[+\-−]?\d+(?:[.,]\d+)*(?:[%％])?")
+_OPERATOR = re.compile(r">=|<=|!=|==|&&|\|\||[<>=≤≥≠]")
+
+
+def _code_lines(block, *, plain=None):
+    if plain is None:
+        plain = block[2].strip().lower() in _TEXT_FENCES
+    clean = str.strip if plain else str.rstrip
+    return [clean(line) for line in block[3].splitlines() if line.strip()]
+
+
+def _code_check(expected, observed):
+    if len(expected) != len(observed):
+        return False, False
+    exact = True
+    for ec, oc in zip(expected, observed):
+        plain = all(m[2].strip().lower() in _TEXT_FENCES for m in (ec, oc))
+        a, b = _code_lines(ec, plain=plain), _code_lines(oc, plain=plain)
+        if a == b:
+            continue
+        exact = False
+        # Display transformations may explain this difference but cannot prove
+        # executable indentation or altered code. Never confirm on this path.
+        def display(lines):
+            return [re.sub(r"\s+", " ", unescape(line).strip()) if plain else unescape(line)
+                    for line in lines]
+        if display(a) != display(b):
+            return False, False
+    return exact, True
+
+
+def _prose_parts(text):
+    return _READBACK_FENCE.sub("\n\x00FENCE\x00\n", text)
+
+
 def _content_stream(text: str) -> str:
-    # Fence language is presentation. Keep its body, including diagram labels.
-    text = _READBACK_FENCE.sub(lambda m: m[3], text)
-    text = re.sub(r"</?(?:hr|br|quote|b|strong|i|em|s|del)\s*/?>", "", text, flags=re.I)
-    text = _HTML_LINK_RE.sub(
-        lambda m: m[1] if unescape(m[2]).strip() == unescape(m[1]).strip() else m[2] + m[1],
-        text,
-    )
-    text = _MD_LINK_RE.sub(
-        lambda m: m[2] if unescape(m[1]).strip() == unescape(m[2]).strip() else m[1] + m[2],
-        text,
-    )
-    return "".join(c for c in unescape(text) if c.isalnum())
+    # Do not discard punctuation, signs, inline operators or emoji.
+    return _canonical_prose_semantic(_prose_parts(text), strip_blockquote_prefix=True)
 
 
-def _code_lines(block):
-    return [line.strip() for line in block[3].splitlines() if line.strip()]
+def _protected(text):
+    prose = _prose_parts(text)
+    inline = tuple(m[0] for m in _INLINE_CODE_RE.finditer(prose))
+    work, _ = _link_tokens(prose)
+    # Two adjacent cell boundaries denote an empty cell, not logical OR.
+    # Keep the explicit per-row check below even when padding changes.
+    work = re.sub(r"(?m)^[ \t]*\|[^\n]*\|[ \t]*$", lambda m: m[0].replace("|", " | "), work)
+    # Quoted numeric comparisons such as "> 10" must retain the operator.
+    work = re.sub(r"(?m)^(?:>|&gt;)+(?![ \t]*[=+\-0-9])", "", work)
+    work = re.sub(r"</?(?:quote|hr|br|strong|b|i|em|del|s)\s*/?>", "", work, flags=re.I)
+    work = re.sub(r"(?m)^\s*[-+*]\s+(?=\S)", "", work)
+    work = unescape(work)
+    tables = tuple(_canonical_prose_semantic(line) for line in prose.splitlines()
+                   if line.strip().startswith("|") and line.strip().endswith("|"))
+    # Ignore token indices: HTML and Markdown links can be mixed in either order.
+    work = re.sub(r"\x01LINK\d+\x01", "", work)
+    return (inline, _NUMBER.findall(work), _OPERATOR.findall(work), tables,
+            re.findall(r"[✅❌⚠→↓↑←✔✘✓✗]\ufe0f?", prose))
+
+
+def _display_only(text):
+    """A second, deliberately non-authoritative view for review-only outcomes."""
+    text = re.sub(r"(?m)^[ \t]*\d+[.)][ \t]+", "LIST ", text)
+    text = re.sub(r"(?i)<sup>(\d+)</sup>", r"[\1]", text)
+    text = re.sub(r"(?m)^[ \t]*(?:(?:>|&gt;)[ \t]*)+(?=[^\d=+\-\s])", "", text)
+    text = re.sub(r"(?m)^\*{3,}$", "---", text)
+    text = re.sub(r"(?i)</?(?:br|quote|code|font|span|strong|em|sup|b|i|hr)(?:\s+[^<>]*)?\s*/?>", "", text)
+    # Unknown paired emphasis wrappers can justify review, never confirmation.
+    text = re.sub(r"(?i)<((?!a\b)[a-z][a-z0-9]*)>([^<>]*)</\1>", r"\2", text)
+    text = re.sub(r"(?m)^---$", "", text)
+    return _spacing(_content_stream(text).translate(str.maketrans("（）“”‘’", "()\"\"''")))
 
 
 def verify_feishu_card_readback(
     observed: str, expected: str, *, allow_projection_uncertain: bool = False,
     allow_layout_whitespace: bool = False,
 ) -> ReadbackResult:
-    """Classify a card projection. The caller must separately prove a final write ACK."""
+    """Only acknowledged Studio finals may keep an unexplained projection."""
     if expected.strip() and observed == expected:
         return ReadbackResult(ReadbackVerdict.VERIFIED, "exact", "")
     if expected.strip() and observed == feishu_markdown_projection(expected):
@@ -1652,28 +1725,34 @@ def verify_feishu_card_readback(
     exp = list(_READBACK_FENCE.finditer(expected))
     obs = list(_READBACK_FENCE.finditer(observed))
     urls_ok = _readback_urls(expected) == _readback_urls(observed)
-    if urls_ok:
-        passed, branch = _compare_blocks(observed, expected, obs, exp,
-                                         allow_layout_whitespace or allow_projection_uncertain)
-        if passed:
-            return ReadbackResult(ReadbackVerdict.VERIFIED, branch, "")
-    else:
+    exp_protected, obs_protected = _protected(expected), _protected(observed)
+    protected_ok = exp_protected == obs_protected
+    passed, branch = _compare_blocks(observed, expected, obs, exp,
+                                     allow_layout_whitespace or allow_projection_uncertain)
+    if not urls_ok:
         branch = "missing_url"
+    elif passed and protected_ok:
+        return ReadbackResult(ReadbackVerdict.VERIFIED, branch, "")
+    elif passed:
+        branch = "protected_content"
 
     e, o = _content_stream(expected), _content_stream(observed)
     head_ok = bool(e) and e[:24] == o[:24]
     tail_ok = bool(e) and e[-24:] == o[-24:]
     length_ok = bool(observed.strip()) and len(observed.strip()) >= int(len(expected.strip()) * .90)
-    code_ok = len(exp) == len(obs) and all(_code_lines(ec) == _code_lines(oc) for ec, oc in zip(exp, obs))
-    # Repeated anchors alone can hide a dropped paragraph or a stale prefix.
-    # Also require the interior alphanumerics and every nonblank code line.
+    code_ok, code_display = _code_check(exp, obs)
     verdict = ReadbackVerdict.MISMATCH
     if (allow_projection_uncertain and length_ok and observed.strip() not in _RETIREMENT_NOTICES
-            and head_ok and tail_ok and e == o and urls_ok and code_ok):
-        verdict = ReadbackVerdict.PROJECTION_UNCERTAIN
+            and urls_ok and code_display):
+        if head_ok and tail_ok and e == o and protected_ok and code_ok:
+            verdict = ReadbackVerdict.PROJECTION_UNCERTAIN
+        elif (exp_protected[0] == obs_protected[0] and (e != o or not code_ok)
+              and _display_only(expected) == _display_only(observed)):
+            verdict = ReadbackVerdict.UNVERIFIABLE
     summary = (f"verdict={verdict.value} branch={branch} exp_len={len(expected)} obs_len={len(observed)} "
                f"exp_fences={len(exp)} obs_fences={len(obs)} head_ok={head_ok} tail_ok={tail_ok} "
-               f"urls_ok={urls_ok} length_ok={length_ok} code_ok={code_ok} content_ok={e == o}")
+               f"urls_ok={urls_ok} length_ok={length_ok} code_ok={code_ok} content_ok={e == o} "
+               f"protected_ok={protected_ok}")
     return ReadbackResult(verdict, branch, summary)
 
 

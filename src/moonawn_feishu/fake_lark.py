@@ -46,7 +46,7 @@ class FakeLark:
         if request_key in self.requests:
             return self.requests[request_key]
         n = digest(request_key)[:12]
-        ref = Ref("fake_card_" + n, "fake_msg_" + n)
+        ref = Ref("fake_card_" + n, "fake_msg_" + n, fingerprint(card))
         self.cards[ref.card_id] = {"route": route, "message_id": ref.message_id,
                                    "card": deepcopy(card), "sequence": 0, "closed": False}
         self.requests[request_key] = ref

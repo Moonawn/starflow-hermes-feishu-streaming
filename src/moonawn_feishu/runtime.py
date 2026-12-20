@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 import threading
@@ -9,6 +10,9 @@ import time
 
 from .engine import Coalescer, Engine
 from .model import Conflict, Event, Identity, Route, digest
+
+
+logger = logging.getLogger(__name__)
 
 
 class CapacityExceeded(RuntimeError):
@@ -250,7 +254,8 @@ class Runtime:
     async def recover_once(self):
         topics = {}
         for phase in list(self.engine.phases.values()):
-            if (not phase.terminal or phase.archived or phase.delivery in {"attention", "withdrawn"}
+            if (not phase.terminal or phase.archived or phase.delivery == "withdrawn"
+                    or phase.delivery == "attention" and not phase.needs_attention_close
                     or phase.delivery == "confirmed" and phase.seal == "closed"):
                 continue
             # Anchors identify individual messages; recovery lanes follow the
@@ -265,7 +270,13 @@ class Runtime:
                 for phase in phases:
                     due = max(phase.retry_after, self._next_attempt.get(phase.identity.key, 0))
                     if self.engine.clock() >= due:
-                        await self._recover_phase(phase)
+                        try:
+                            await self._recover_phase(phase)
+                        except Exception as exc:
+                            # A malformed phase must not stop recovery for other
+                            # topics. Exceptions can contain message bodies.
+                            logger.warning("Isolated recovery failure type=%s", type(exc).__name__)
+                            self._next_attempt[phase.identity.key] = self.engine.clock() + 30
                     # A backoff is still an outstanding delivery. Keep later
                     # replies in this lane behind it, including between sweeps.
                     if phase.delivery in {"pending", "unknown"}:

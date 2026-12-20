@@ -32,7 +32,7 @@ from moonawn_feishu.runtime import Runtime
 from moonawn_feishu.store import Store
 from moonawn_feishu.telemetry import TurnTelemetry
 from moonawn_feishu.tool_display import native_action, native_preview
-from moonawn_feishu.transport import RateLimited, Ref, StreamSessionExpired, Unavailable
+from moonawn_feishu.transport import RateLimited, Ref, StreamSessionExpired, Unavailable, UnknownOutcome
 
 
 class _SyntheticCardWire:
@@ -56,6 +56,11 @@ class _SyntheticCardWire:
             return HTTPResult(200, {"code": 0, "data": {"card_id": "card_1"}})
         if "/im/v1/messages" in path and method == "POST":
             return HTTPResult(200, {"code": 0, "data": {"message_id": "om_1", "chat_id": "oc_1"}})
+        if method == "GET" and "/im/v1/messages/" in path:
+            item = {"message_id": "om_1", "chat_id": "oc_1", "msg_type": "interactive",
+                    "sender": {"id_type": "app_id", "id": "app1"},
+                    "body": {"content": json.dumps(self.last_card)}}
+            return HTTPResult(200, {"code": 0, "data": {"items": [item]}})
         if "/cards/" in path and body and "sequence" in body:
             if body["sequence"] <= self.server_seq:
                 return HTTPResult(400, {"code": 300317})
@@ -616,6 +621,72 @@ class CardKitProtectionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.wire.calls[-1][0], "PATCH")
         self.assertIsNone(self.store.operation("sealed:" + ref.card_id))
 
+    async def test_incomplete_2xx_is_not_a_final_card_ack(self):
+        self.wire.request = AsyncMock(return_value=HTTPResult(202, {"code": 0}))
+        with self.assertRaises(UnknownOutcome):
+            await self.transport.update(self.route, Ref("card", "msg"), {}, 1)
+
+    async def test_settings_auth_errors_never_fall_back(self):
+        for status in (401, 403):
+            self.wire.request = AsyncMock(return_value=HTTPResult(status, {"code": status}))
+            with self.assertRaises(Unavailable):
+                await self.transport.close(self.route, Ref("card", "msg"), status, card={})
+            self.wire.request.assert_awaited_once()
+            self.assertEqual(self.wire.request.await_args.args[0], "PATCH")
+
+    async def test_405_and_empty_404_require_fresh_explicit_seal(self):
+        card = {"schema": "2.0", "config": {"streaming_mode": True}, "body": {"elements": []}}
+        ref = await self.transport.create(self.route, card, "empty-settings")
+        real = self.wire.request
+        for status in (404, 405):
+            async def unsupported(method, path, body=None):
+                if path.endswith("/settings"):
+                    return HTTPResult(status, {})
+                return await real(method, path, body)
+
+            self.wire.request = unsupported
+            await self.transport.close(self.route, ref, self.wire.server_seq + 1, card=card)
+            self.assertEqual(self.wire.calls[-1][0], "GET")
+            self.assertIs(self.wire.last_card["config"]["streaming_mode"], False)
+
+        async def stale(method, path, body=None):
+            if method == "GET":
+                self.wire.last_card["config"].pop("streaming_mode", None)
+            return await unsupported(method, path, body)
+
+        self.wire.request = stale
+        with self.assertRaises(UnknownOutcome):
+            await self.transport.close(self.route, ref, self.wire.server_seq + 1, card=card)
+
+    async def test_static_seal_put_cannot_confirm_corrupt_body(self):
+        card = {"schema": "2.0", "config": {"streaming_mode": True},
+                "body": {"elements": [{"element_id": "answer", "tag": "markdown", "content": "full answer"}]}}
+        ref = await self.transport.create(self.route, card, "corrupt")
+        self.wire.fail_settings_404 = True
+        request = self.wire.request
+
+        async def corrupt(method, path, body=None):
+            if method == "GET":
+                self.wire.last_card["body"]["elements"][0]["content"] = "half"
+            return await request(method, path, body)
+
+        self.wire.request = corrupt
+        with self.assertRaises(UnknownOutcome):
+            await self.transport.close(self.route, ref, 1, card=card)
+        self.assertIsNone(self.store.operation("sealed:" + ref.card_id))
+
+    async def test_malformed_answer_is_isolated_from_valid_markdown(self):
+        bad = {"element_id": "answer", "tag": "plain_text"}
+        good = {"element_id": "answer", "tag": "markdown", "content": "ok"}
+        card = {"schema": "2.0", "config": {}, "body": {"elements": [bad, good]}}
+        self.assertEqual(body_text(card), "ok")
+        ref = await self.transport.create(self.route, card, "malformed")
+        with self.assertRaises(UnknownOutcome):
+            await self.transport.read(self.route, ref)
+        for value in (None, [bad], [{**good, "content": None}], [None]):
+            card["body"]["elements"] = value
+            self.assertEqual(body_text(card), "")
+
     async def test_540s_proactive_renewal_and_200850_self_heal_in_engine(self):
         now = [1000.0]
         engine = Engine(self.store, self.transport, clock=lambda: now[0])
@@ -672,8 +743,9 @@ class ProjectionVerdictTests(unittest.TestCase):
             ("alpha", "alpha", "exact"),
             ("\n## alpha", "## alpha", "projection"),
             ("|  | 1 |", "| | 1 |", "canonical_prose"),
+            ("|| 1 |", "| | 1 |", "canonical_prose"),
             ("alpha", "> alpha", "blockquote_prose"),
-            ("a b", "ab", "nonws_prose"),
+            ("中 文", "中文", "nonws_prose"),
             ("- alpha", "* **alpha**", "semantic_prose"),
         ):
             with self.subTest(branch=branch):
@@ -701,6 +773,65 @@ class ProjectionVerdictTests(unittest.TestCase):
         self.assertEqual(result.verdict, ReadbackVerdict.MISMATCH)
         self.assertIn("length_ok=False", result.summary)
 
+
+    def test_integrity_checks_precede_every_studio_acceptance_branch(self):
+        cases = [
+            ("-12.5%", "125%"), ("-12.5%", "12.5%"), ("99.9%", "999%"),
+            ("90.48%", "9048%"), ("12.5%", "12.5"), ("+10", "-10"),
+            ("- 12.5%", "+ 12.5%"), ("a ** b ** c", "a b c"),
+            (r"| a\|b | c |", "| a | b | c |"),
+            ("a >= 10", "a <= 10"), ("a > b", "a < b"), ("x != y", "x == y"),
+            ("`x != y`", "`x == y`"), ("`a  b`", "`a b`"),
+            ("| 1 | 23 |", "| 12 | 3 |"), ("| | title |", "| title |"),
+            ("not able", "notable"), ("a b", "ab"), ("1 23", "123"),
+            ("not\nable", "notable"), ("not **able**", "notable"),
+            ("✅", "❌"), ("⚠️", ""), ("→", "↓"), ("↓", ""),
+            ("[x](https://x.com/a__b)", "[x](https://x.com/ab)"),
+            ("[x](https://x.com/a?q=1&copy=2)", "[x](https://x.com/a?q=1©=2)"),
+            ("[x](https://x.com/a)", "<a href='https://x.com/b' data-href='https://x.com/a'>x</a>"),
+        ]
+        for lang in ("python", "yaml", "Makefile"):
+            cases.append((f"```{lang}\nif ok:\n    run()\n```", f"```{lang}\nif ok:\nrun()\n```"))
+        for orig, changed in cases:
+            with self.subTest(orig=orig, changed=changed):
+                exp = "start" * 20 + "\n" + orig + "\n" + "end" * 20
+                obs = exp.replace(orig, changed, 1)
+                self.assertFalse(feishu_card_content_equivalent(obs, exp, allow_layout_whitespace=True))
+                for x, y in ((exp, obs), (exp + "\n```text\nline\n```", obs + "\n```Text\nline\n```")):
+                    res = verify_feishu_card_readback(y, x, allow_projection_uncertain=True)
+                    self.assertEqual(res.verdict, ReadbackVerdict.MISMATCH, res.summary)
+
+    def test_links_have_one_shared_destination_with_or_without_fence_rewrite(self):
+        from moonawn_feishu.render import _readback_urls
+        u = "https://x.com/a__b?q=1&y=2"
+        cases = [(u, f"<a target='blank' href = '{u}'><b>{u}</b></a>"),
+                 (u, f"[**~~{u}~~**]({u})"),
+                 (u, f"[**{u}**]({u})"), (u, f"[~~{u}~~]({u})"),
+                 (u + "：推荐", f"[{u}]({u})：推荐"),
+                 (u + "推荐", f"[{u}]({u})推荐"), (u + ".", f"[{u}.]({u})"),
+                 (f"[label]({u} 'title')", f'<a href = "{u}"><strong>label</strong></a>')]
+        for entity in ("&amp;", "&#38;", "&#x26;"):
+            encoded = u.replace("&", entity)
+            cases.append((u, f"[{encoded}]({encoded})"))
+        for exp, obs in cases:
+            with self.subTest(obs=obs):
+                self.assertEqual(_readback_urls(obs), [u])
+                self.assertTrue(feishu_card_content_equivalent(obs, exp, allow_layout_whitespace=True))
+                result = verify_feishu_card_readback(obs + "\n```Text\nline\n```",
+                    exp + "\n```text\nline\n```", allow_projection_uncertain=True)
+                self.assertEqual(result.verdict, ReadbackVerdict.PROJECTION_UNCERTAIN, result.summary)
+
+    def test_display_only_changes_need_review_and_real_ack(self):
+        for exp, obs in (("1. alpha\n2. beta", "1. alpha\n1. beta"),
+                         ("[1] note", "<sup>1</sup> note"), ("词", "<mark>词</mark>"),
+                         ("```text\na & b\n```", "```text\na &amp; b\n```"),
+                         ("```text\nA   B\n```", "```text\nA B\n```"),
+                         ("---", "***"), ("> > text", "<quote><quote>text</quote></quote>")):
+            exp, obs = "start" * 20 + "\n" + exp, "start" * 20 + "\n" + obs
+            with self.subTest(obs=obs):
+                self.assertEqual(verify_feishu_card_readback(obs, exp).verdict, ReadbackVerdict.MISMATCH)
+                v = verify_feishu_card_readback(obs, exp, allow_projection_uncertain=True)
+                self.assertEqual(v.verdict, ReadbackVerdict.UNVERIFIABLE, v.summary)
 
 class MultiCardTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -827,6 +958,21 @@ class MultiCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(c["closed"] for c in self.fake.cards.values()))
         self.assertFalse(self.fake.messages)
 
+    async def test_unverifiable_part_is_kept_and_sealed_without_a_text_handoff(self):
+        text = "甲" * 5999 + "\n1. alpha\n2. beta\n" + "乙" * 5000
+        self.project(lambda b: b.replace("2. beta", "1. beta"))
+        with self.assertLogs("moonawn_feishu.engine", "WARNING"):
+            p = await self.send("final", text)
+        self.assertEqual((p.delivery, p.seal), ("attention", "closed"))
+        self.assertTrue(all(part["sealed"] for part in p.parts))
+        self.assertFalse(p.parts[1]["verified"])
+        self.assertTrue(p.parts[1]["diagnostic"].startswith("unverifiable_card_kept:"))
+        self.assertFalse(self.fake.messages)
+        self.restart()
+        counts = self.fake.counts.copy()
+        await Runtime(self.engine).recover_once()
+        self.assertEqual(self.fake.counts, counts)
+
     async def test_second_text_post_failure_preserves_preview(self):
         self.phase.header.pop("oversize_mode")
         p = await self.send("snapshot", "preview")
@@ -891,6 +1037,264 @@ class MultiCardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await transport.read(self.ident.route, ref)).closed, closed)
         del card["config"]["streaming_mode"]
         self.assertTrue((await transport.read(self.ident.route, ref)).closed)
+
+    def bind_api(self, wire):
+        self.engine.transport = FeishuTransport(self.store, wire, tenant="app", bot="bot",
+                                                profile="profile", send_interval=0, clock=lambda: self.now)
+
+    async def test_rate_limited_preview_entity_gets_real_final_put_after_restart(self):
+        from test_transport import DocumentedAPI
+        from moonawn_feishu.render import fingerprint
+        wire = DocumentedAPI(self.ident.route)
+        self.bind_api(wire)
+        wire.fail("send", "rate")
+        p = await self.send("snapshot", "收益 12.5%")
+        entity = next(iter(wire.cards.values()))
+        old_hash = fingerprint(entity["card"])
+        self.assertEqual(body_text(entity["card"]), "收益 12.5%")
+        await self.send("final", "收益 -12.5%")
+        self.assertFalse(p.final_ack_hash)
+        self.restart()
+        self.now += 4
+        self.bind_api(wire)
+        request = wire.request
+        async def inspect(method, path, body=None):
+            if method == "PUT":
+                phase = self.engine.phases[self.ident.key]
+                self.assertEqual(phase.last_render_hash, old_hash)
+                self.assertFalse(phase.final_ack_hash)
+            return await request(method, path, body)
+        wire.request = inspect
+        p = await self.send()
+        self.assertEqual((p.delivery, p.seal, p.update_attempts), ("confirmed", "closed", 1))
+        self.assertEqual(body_text(entity["card"]), "收益 -12.5%")
+        self.assertEqual(p.final_ack_hash, fingerprint(entity["card"]))
+        self.assertEqual(len(wire.messages), 1)
+        self.assertEqual([m for m, _, _ in wire.requests].count("PUT"), 1)
+        recovered = await self.engine.transport.recover_create(self.ident.route, self.ident.key + ":card")
+        self.assertEqual(recovered.render_hash, old_hash)
+
+    async def test_recovered_old_entity_is_repaired_in_place(self):
+        from test_transport import DocumentedAPI
+        wire = DocumentedAPI(self.ident.route)
+        self.bind_api(wire)
+        wire.fail("send", "lost_ack")
+        await self.send("snapshot", "draft 12%")
+        self.restart()
+        self.bind_api(wire)
+        p = await self.send("final", "draft -12%")
+        self.assertEqual((p.delivery, p.update_attempts, len(wire.messages)), ("confirmed", 1, 1))
+        self.assertEqual(body_text(wire.cards[p.card_id]["card"]), "draft -12%")
+
+    async def test_split_recovers_lost_preview_receipt_before_planning_cards(self):
+        self.fake.fail_next("create", "lost_ack")
+        await self.send("snapshot", "draft")
+        ref = self.fake.requests[self.ident.key + ":card"]
+        self.restart()
+        self.fake.recover_create = AsyncMock(return_value=ref)
+        p = await self.send("final", self.text)
+        self.assert_series(p, self.text)
+        self.assertEqual(p.parts[0]["card_id"], ref.card_id)
+        self.assertNotEqual(p.parts[0]["ack_hash"], ref.render_hash)
+        self.assertEqual(self.fake.counts["update"], 1)
+        self.assertEqual(self.fake.counts["create"], len(p.parts))
+
+    async def test_mismatched_split_receipt_repairs_only_that_part(self):
+        create = self.fake.create
+        async def stale(route, card, key):
+            if ":card:1:" in key:
+                card = deepcopy(card)
+                next(el for el in card["body"]["elements"] if el.get("element_id") == "answer")["content"] = "old"
+            return await create(route, card, key)
+        self.fake.create = stale
+        p = await self.send("final", self.text)
+        self.assert_series(p, self.text)
+        self.assertEqual(self.fake.counts["update"], 1)
+        self.assertEqual([cid for op, cid, _ in self.fake.history if op == "update"], [p.parts[1]["card_id"]])
+
+    async def test_405_seal_accepts_same_review_projection_without_confirming_delivery(self):
+        from test_transport import DocumentedAPI
+        wire = DocumentedAPI(self.ident.route)
+        self.bind_api(wire)
+        request = wire.request
+
+        async def project(method, path, body=None):
+            if path.endswith("/settings"):
+                return HTTPResult(405, {})
+            response = await request(method, path, body)
+            if method == "GET":
+                item = response.data["data"]["items"][0]["body"]
+                item["content"] = item["content"].replace("2. beta", "1. beta")
+            return response
+
+        wire.request = project
+        await self.send("snapshot", "draft")
+        with self.assertLogs("moonawn_feishu.engine", "WARNING"):
+            p = await self.send("final", "1. alpha\n2. beta")
+        self.assertEqual((p.delivery, p.seal), ("attention", "closed"))
+        self.assertEqual(len(wire.messages), 1)
+        self.assertIsNotNone(self.store.operation("sealed:" + p.card_id))
+        self.assertEqual(body_text(wire.cards[p.card_id]["card"]), p.body)
+
+    async def test_unverifiable_is_sealed_and_not_retried_or_resent(self):
+        await self.send("snapshot", "draft")
+        self.project(lambda b: b.replace("2. beta", "1. beta"))
+        with self.assertLogs("moonawn_feishu.engine", "WARNING") as logs:
+            p = await self.send("final", "private content\n1. alpha\n2. beta")
+        self.assertIn("verdict=unverifiable", logs.output[0])
+        self.assertNotIn("private content", logs.output[0])
+        self.assertEqual((p.delivery, p.mode, p.seal), ("attention", "card", "closed"))
+        self.assertEqual(p.diagnostic, "unverifiable_card_kept:prose_mismatch")
+        self.assertFalse(self.engine.confirmed(self.ident, p.body))
+        counts = self.fake.counts.copy()
+        self.restart()
+        await Runtime(self.engine).recover_once()
+        await self.send()
+        self.assertEqual(self.fake.counts, counts)
+        self.assertFalse(self.fake.messages)
+        self.assertEqual(body_text(self.fake.cards[p.card_id]["card"]), p.body)
+
+    async def test_review_seal_recovers_after_restart_without_resending(self):
+        await self.send("snapshot", "draft")
+        self.project(lambda b: b.replace("2. beta", "1. beta"))
+        self.fake.fail_next("close", "rate_limit")
+        with self.assertLogs("moonawn_feishu.engine", "WARNING"):
+            p = await self.send("final", "1. alpha\n2. beta")
+        self.assertTrue(p.needs_attention_close)
+        self.restart()
+        self.now += 5
+        self.fake.read = AsyncMock(side_effect=AssertionError("no revalidation"))
+        await Runtime(self.engine).recover_once()
+        p = self.engine.phases[self.ident.key]
+        self.assertEqual((p.delivery, p.seal), ("attention", "closed"))
+        self.assertEqual(p.diagnostic, "unverifiable_card_kept:prose_mismatch")
+        self.assertEqual((self.fake.counts["close"], self.fake.counts["update"]), (2, 1))
+        self.assertFalse(self.fake.messages)
+
+    async def test_attention_seal_budget_persists_across_restarts(self):
+        self.phase.header.pop("oversize_mode")
+        await self.send("snapshot", "draft")
+        self.fake.fail_next("send_text", "reject")
+        for _ in range(4):
+            self.fake.fail_next("close", "offline")
+        await self.send("final", self.text)
+        for _ in range(4):
+            self.restart()
+            self.now += 30
+            await Runtime(self.engine).recover_once()
+        p = self.engine.phases[self.ident.key]
+        self.assertEqual((p.delivery, p.diagnostic), ("attention", "text_rejected"))
+        self.assertEqual((self.fake.counts["close"], self.fake.counts["send_text"]), (3, 1))
+        self.assertFalse(p.needs_attention_close)
+
+    async def test_mixed_reply_recovers_unsealed_prefix_without_replacing_it(self):
+        await self.send("snapshot", "draft")
+        self.fake.fail_next("close", "offline")
+        self.fake.fail_next("close", "offline")
+        self.fake.fail_next("create", "reject")
+        p = await self.send("final", self.text)
+        self.assertEqual((p.delivery, p.seal, p.mode), ("confirmed", "unknown", "text"))
+        counts = self.fake.counts.copy()
+        self.restart()
+        p = await self.send()
+        self.assertTrue(p.parts[0]["sealed"])
+        self.assertEqual(p.seal, "closed")
+        self.assertEqual(body_text(self.fake.cards[p.card_id]["card"]), p.parts[0]["text"])
+        self.assertEqual(self.fake.counts["close"], counts["close"] + 1)
+        for method in ("create", "update", "send_text"):
+            self.assertEqual(self.fake.counts[method], counts[method])
+
+    async def test_styled_automatic_link_never_retires_long_card(self):
+        url = "https://x.com/a"
+        text = "甲" * 5100 + "\n" + url + "\nend"
+        self.project(lambda b: b.replace(url, f'<a href="{url}"><b>{url}</b></a>'))
+        await self.send("snapshot", "draft")
+        p = await self.send("final", text)
+        for _ in range(4):
+            await self.send()
+        self.assertEqual((p.delivery, p.mode, p.seal), ("confirmed", "card", "closed"))
+        self.assertFalse(self.fake.messages or p.preview_retired)
+
+    async def test_seal_only_never_reads_body_again(self):
+        await self.send("snapshot", "draft")
+        self.project(lambda b: b.replace("```text", "```Text"))
+        self.fake.fail_next("close", "rate_limit")
+        with self.assertLogs("moonawn_feishu.engine", "WARNING"):
+            p = await self.send("final", "lead\n```text\nline\n```\nend")
+        self.assertEqual((p.delivery, p.seal), ("confirmed", "open"))
+        self.now += 4
+        self.restart()
+        self.fake.read = AsyncMock(side_effect=AssertionError("must not revalidate confirmed body"))
+        p = await self.send()
+        self.assertEqual((p.delivery, p.seal), ("confirmed", "closed"))
+        self.assertFalse(self.fake.messages)
+
+    async def test_rejected_part_two_seal_allows_three_then_recovers_independently(self):
+        self.fake.fail_next("close", "")
+        self.fake.fail_next("close", "reject")
+        text = self.text + "丙" * 4000
+        p = await self.send("final", text)
+        self.assertEqual(self.fake.counts["create"], 3)
+        self.assertTrue(all(part["verified"] for part in p.parts))
+        self.assertEqual([part["sealed"] for part in p.parts], [True, False, True])
+        self.restart()
+        self.assert_series(await self.send(), text)
+        self.assertEqual(self.fake.counts["create"], 3)
+        self.assertEqual(self.fake.counts["update"], 0)
+
+    async def test_rejected_text_handoff_closes_untouched_original(self):
+        self.phase.header.pop("oversize_mode")
+        await self.send("snapshot", "preview")
+        self.fake.fail_next("send_text", "reject")
+        p = await self.send("final", self.text)
+        self.assertEqual((p.delivery, p.seal, p.preview_retired), ("attention", "closed", False))
+        self.assertEqual(body_text(self.fake.cards[p.card_id]["card"]), "preview")
+        self.assertEqual(self.fake.counts["update"], 0)
+
+    async def test_broken_phase_cannot_stop_other_chat_recovery(self):
+        other = Identity(replace(self.ident.route, chat="other"), "turn2")
+        self.engine.accept(Event(self.ident, "f", 1, "final", "first"))
+        self.engine.accept(Event(other, "b", 0, "begin"))
+        self.engine.accept(Event(other, "f", 1, "final", "second"))
+        sync = self.engine.sync
+        async def isolated(key):
+            if key == self.ident.key:
+                raise KeyError("private payload")
+            return await sync(key)
+        self.engine.sync = isolated
+        with self.assertLogs("moonawn_feishu.runtime", "WARNING") as logs:
+            await Runtime(self.engine).recover_once()
+        self.assertNotIn("private payload", logs.output[0])
+        self.assertTrue(self.engine.confirmed(other, "second"))
+
+    async def test_host_never_calls_native_for_existing_card_on_store_close_or_attention(self):
+        from test_hermes_plugin import NativeAdapter, Result
+        from moonawn_feishu.runtime import Scope
+        adapter = adapter_class(NativeAdapter)()
+        adapter.native_calls = []
+        adapter._moonawn = runtime = Runtime(self.engine)
+        scope = Scope(self.ident.route, "session", "inbound")
+        reply = runtime.begin(scope)
+        reply.emit("snapshot", "preview")
+        await reply.queue.drain()
+        token = _dispatch.set(Dispatch(adapter, scope, session=reply))
+        self.addCleanup(_dispatch.reset, token)
+        module = types.ModuleType("gateway.platforms.base")
+        module.SendResult = Result
+        with patch.dict(sys.modules, {"gateway.platforms.base": module}):
+            for mode in ("attention", "closed", "exception", "detached"):
+                reply.phase.delivery = "attention" if mode in ("attention", "detached") else "pending"
+                reply.phase.diagnostic = "unverifiable_card_kept:prose_mismatch"
+                if mode == "closed":
+                    self.store.close()
+                if mode == "detached":
+                    adapter._moonawn = None
+                reply.commit = AsyncMock(return_value=False, side_effect=(
+                    sqlite3.ProgrammingError("closed") if mode == "exception" else None))
+                result = await adapter.send(self.ident.route.chat, "final", metadata={"notify": True})
+                self.assertFalse(result.success)
+                self.assertTrue(adapter._send_retry_is_final(result))
+                self.assertEqual(adapter.native_calls, [])
 
     def assert_series(self, p, text):
         self.assertEqual((p.mode, p.delivery, p.seal), ("cards", "confirmed", "closed"))

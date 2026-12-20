@@ -38,6 +38,12 @@ _progress_notice = ContextVar("moonawn_feishu_progress_notice", default=None)
 logger = logging.getLogger(__name__)
 
 
+def _owns_delivery(reply):
+    phase = getattr(reply, "phase", None)
+    return bool(phase and (phase.card_id or phase.message_id or phase.create_attempted
+                           or phase.parts or phase.terminal or phase.delivery != "pending"))
+
+
 @dataclass
 class Dispatch:
     adapter: object
@@ -468,7 +474,7 @@ class ManagedConsumer:
         if self.trace:
             self.trace.mark('host_final')
         if self._runtime_closed():
-            logger.warning("Moonawn finalize deferred to native send: delivery store closed mid-turn")
+            logger.warning("Moonawn finalize interrupted by delivery store closure")
             return False
         self._drain_mailbox()
         if not self._run_still_current():
@@ -1032,6 +1038,12 @@ def adapter_class(native):
                     if len(notice['ids']) < 8:
                         notice['ids'].add(str(result.message_id))
                 return result
+            if (dispatch and dispatch.adapter is self and dispatch.scope.route.chat == chat_id
+                    and (metadata or {}).get("notify") and _owns_delivery(dispatch.session)
+                    and (self._moonawn is None or dispatch.session.phase.delivery == "attention")):
+                from gateway.platforms.base import SendResult
+                return SendResult(success=False, error="Existing delivery retained for review",
+                                  raw_response={"moonawn_delivery_owner": dispatch.session.identity.key})
             if (self._moonawn is None or dispatch is None or dispatch.adapter is not self or dispatch.native_only
                     or dispatch.scope.route.chat != chat_id or not (metadata or {}).get("notify")):
                 safe_reply_to = reply_to
@@ -1057,14 +1069,20 @@ def adapter_class(native):
                 return SendResult(success=False, error="Reply identity/final mismatch; explicit continuation required",
                                   raw_response={"moonawn_delivery_owner": reply.identity.key})
             except sqlite3.ProgrammingError:
-                logger.warning("Moonawn delivery store closed mid-turn; falling back to native send")
+                if _owns_delivery(reply):
+                    return SendResult(success=False, error="Existing delivery retained after store interruption",
+                                      raw_response={"moonawn_delivery_owner": reply.identity.key})
+                logger.warning("Moonawn delivery store closed before delivery; falling back to native send")
                 safe_reply_to = None if (not (metadata or {}).get("thread_id") and _is_synthetic_reply_id(reply_to)) else reply_to
                 return await super().send(chat_id, content, reply_to=safe_reply_to, metadata=metadata)
-            if not confirmed and getattr(getattr(getattr(reply, "runtime", None), "engine", None), "store", None) and reply.runtime.engine.store.closed:
+            if (not confirmed and not _owns_delivery(reply)
+                    and getattr(getattr(getattr(reply, "runtime", None), "engine", None), "store", None)
+                    and reply.runtime.engine.store.closed):
                 safe_reply_to = None if (not (metadata or {}).get("thread_id") and _is_synthetic_reply_id(reply_to)) else reply_to
                 return await super().send(chat_id, content, reply_to=safe_reply_to, metadata=metadata)
             return SendResult(success=confirmed, message_id=reply.phase.message_id or None,
-                              error=None if confirmed else "Delivery retained by Moonawn; receipt reconciliation pending",
+                              error=(None if confirmed else "Existing delivery retained for review"
+                                     if reply.phase.delivery == "attention" else "Delivery reconciliation pending"),
                               raw_response={"moonawn_delivery_owner": reply.identity.key})
 
         def _moonawn_finish_progress(self, notice):

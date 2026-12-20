@@ -1,7 +1,7 @@
 """Explicit transport outcomes. No HTTP client, credentials or network side effects."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from typing import Protocol
 from .model import Route
@@ -37,6 +37,8 @@ class StreamSessionExpired(Rejected):
 class Ref:
     card_id: str
     message_id: str
+    render_hash: str = field(default="", compare=False)
+    kept_projection_hash: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)

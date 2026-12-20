@@ -94,7 +94,12 @@ class Engine:
             p.diagnostic = "markdown_projection_verified"
         else:
             logger.warning("CardKit readback: %s", result.summary)
-            if result.verdict is ReadbackVerdict.PROJECTION_UNCERTAIN:
+            if p.mode == "card" and result.verdict in (
+                    ReadbackVerdict.UNVERIFIABLE, ReadbackVerdict.PROJECTION_UNCERTAIN):
+                p.kept_projection_hash = digest(p.final_ack_hash + observation.body)
+            if result.verdict is ReadbackVerdict.UNVERIFIABLE:
+                p.diagnostic = f"unverifiable_card_kept:{result.branch}"
+            elif result.verdict is ReadbackVerdict.PROJECTION_UNCERTAIN:
                 p.diagnostic = f"projection_uncertain_kept:{result.branch}"
         return result.verdict
 
@@ -113,7 +118,8 @@ class Engine:
             p = self.phases[key]
             if getattr(self.store, "closed", False):
                 return p
-            if p.archived or p.delivery in {"withdrawn", "attention"} or self.clock() < p.retry_after:
+            if (p.archived or p.delivery == "withdrawn" or self.clock() < p.retry_after
+                    or p.delivery == "attention" and not p.needs_attention_close):
                 return p
             before_state = p.encode()
             # A recovery/coalescing worker may have queued before the final
@@ -130,7 +136,7 @@ class Engine:
                     return p
                 # A rejected final-style write can have a confirmed body and
                 # closed stream. Preserve its bounded retry budget as before.
-            if p.identity.phase:
+            if p.identity.phase and not p.needs_attention_close:
                 prev = self.phases.get(replace(p.identity, phase=p.identity.phase - 1).key)
                 if prev is None or prev.delivery in {"attention", "withdrawn"}:
                     p.delivery, p.diagnostic = "attention", "previous_delivery_unavailable"
@@ -159,7 +165,8 @@ class Engine:
             except Rejected:
                 p.delivery, p.diagnostic = "attention", "operation_rejected"
             except asyncio.CancelledError:
-                p.diagnostic = "interrupted_reconcile_before_retry"
+                if p.delivery != "attention":
+                    p.diagnostic = "interrupted_reconcile_before_retry"
                 self.store.save(p)
                 raise
             finally:
@@ -177,6 +184,12 @@ class Engine:
             return p
 
     async def _sync(self, p: Phase):
+        if p.delivery == "attention":
+            return await self._attention_close(p)
+        if p.mode == "card" and p.delivery == "confirmed" and p.seal != "closed":
+            # A settled body must never re-enter the delivery / fallback path.
+            await self._close(p)
+            return
         if p.mode == "cards":
             if p.terminal:
                 await self._cards(p)
@@ -206,8 +219,11 @@ class Engine:
                 expected_hash = fingerprint(expected_card)
             except CardBudgetExceeded:
                 expected_card = expected_hash = None
-            final_ack = bool(expected_hash and p.last_render_hash == expected_hash)
-            if self._verify(p, observed, p.body, final_ack=final_ack) is not ReadbackVerdict.MISMATCH:
+            final_ack = bool(expected_hash and p.final_ack_hash == expected_hash)
+            verdict = self._verify(p, observed, p.body, final_ack=final_ack)
+            if verdict is ReadbackVerdict.UNVERIFIABLE:
+                return await self._keep_unverified(p, observed, expected_card)
+            if verdict is not ReadbackVerdict.MISMATCH:
                 p.delivery = "confirmed"
                 if current_trace():
                     current_trace().mark('confirmed')
@@ -218,7 +234,7 @@ class Engine:
             else:
                 # An ACK or a cached render hash is not proof of the observed
                 # body; a known stale card must receive the exact final again.
-                p.last_render_hash = ""
+                p.last_render_hash = p.final_ack_hash = ""
         try:
             card = self._render(p)
         except CardBudgetExceeded:
@@ -228,6 +244,13 @@ class Engine:
             # No pending ambiguous write may be bypassed. A known-card read
             # is required before replacing a preview with a text delivery.
             if p.create_attempted and not p.card_id:
+                recover = getattr(self.transport, "recover_create", None)
+                recovered = await recover(route, f"{p.identity.key}:card") if recover else None
+                if recovered:
+                    p.card_id, p.message_id = recovered.card_id, recovered.message_id
+                    p.last_render_hash = recovered.render_hash
+                    self.store.save(p)
+                    return await self._sync(p)
                 p.delivery = "unknown"
                 p.diagnostic = "creation_receipt_required"
                 return
@@ -275,28 +298,25 @@ class Engine:
         if not p.card_id:
             if p.create_attempted:
                 recover = getattr(self.transport, "recover_create", None)
-                if recover:
-                    recovered = await recover(route, f"{p.identity.key}:card")
-                    if recovered:
-                        p.card_id, p.message_id = recovered.card_id, recovered.message_id
-                        self.store.save(p)
-                        return await self._sync(p)
-                p.delivery = "unknown"
-                p.diagnostic = "creation_receipt_required"
-                return
-            p.create_attempted = True
-            self.store.save(p)  # write-ahead before any external operation
-            try:
-                ref = await self.transport.create(route, card, f"{p.identity.key}:card")
-            except RateLimited:
-                p.create_attempted = False  # definitive non-commit
-                raise
-            except Rejected:
-                p.mode = "text"
-                self.store.save(p)
-                if p.terminal:
-                    await self._text(p)
-                return
+                ref = await recover(route, f"{p.identity.key}:card") if recover else None
+                if not ref:
+                    p.delivery = "unknown"
+                    p.diagnostic = "creation_receipt_required"
+                    return
+            else:
+                p.create_attempted = True
+                self.store.save(p)  # write-ahead before any external operation
+                try:
+                    ref = await self.transport.create(route, card, f"{p.identity.key}:card")
+                except RateLimited:
+                    p.create_attempted = False  # definitive non-commit
+                    raise
+                except Rejected:
+                    p.mode = "text"
+                    self.store.save(p)
+                    if p.terminal:
+                        await self._text(p)
+                    return
             p.card_id, p.message_id = ref.card_id, ref.message_id
             p.card_created_at = self.clock()
             if not terminal_frame:
@@ -304,11 +324,16 @@ class Engine:
             trace = current_trace()
             if trace:
                 trace.mark('first_card_ack')
-            p.clarify_ack = prompt_hash
-            p.last_render_hash = render_hash
-            p.last_structure_hash = structure_hash
+            # An entity POST can precede a rate-limited message POST. Its
+            # immutable payload, not the current desired render, owns the ACK.
+            p.last_render_hash = ref.render_hash
+            if ref.render_hash == render_hash:
+                p.clarify_ack = prompt_hash
+                p.last_structure_hash = structure_hash
+                if terminal_frame:
+                    p.final_ack_hash = render_hash
             self.store.save(p)
-        elif render_hash != p.last_render_hash:
+        if render_hash != p.last_render_hash or (terminal_frame and p.final_ack_hash != render_hash):
             if p.terminal and p.update_attempts >= 3:
                 if p.delivery == "confirmed":
                     p.diagnostic = "body_confirmed_final_style_budget_exhausted"
@@ -396,6 +421,9 @@ class Engine:
             p.clarify_ack = prompt_hash
             p.last_render_hash = render_hash
             p.last_structure_hash = structure_hash
+            if terminal_frame:
+                p.final_ack_hash = render_hash
+                self.store.save(p)
         if live:
             if deferred_panel is None:
                 panel_at = self.clock()
@@ -417,7 +445,10 @@ class Engine:
             if current_trace():
                 current_trace().mark('final_card_ack')
             observation = await self.transport.read(route, ref)
-            if self._verify(p, observation, p.body, final_ack=True) is not ReadbackVerdict.MISMATCH:
+            verdict = self._verify(p, observation, p.body, final_ack=p.final_ack_hash == render_hash)
+            if verdict is ReadbackVerdict.UNVERIFIABLE:
+                return await self._keep_unverified(p, observation, card)
+            if verdict is not ReadbackVerdict.MISMATCH:
                 p.delivery = "confirmed"
                 if current_trace():
                     current_trace().mark('confirmed')
@@ -477,10 +508,39 @@ class Engine:
         next(e for e in card["body"]["elements"] if e.get("element_id") == "answer")["content"] = text
         p.last_render_hash = fingerprint(card)
 
-    async def _close(self, p: Phase, *, card=None):
+    async def _keep_unverified(self, p, observation, card):
+        p.delivery = "attention"
+        p.seal = "closed" if observation.closed else "open"
+        self.store.save(p)
+        await self._attention_close(p, card=card)
+
+    async def _attention_close(self, p, *, card=None):
+        # Never render a retirement notice or an oversized body on this path.
+        if not p.needs_attention_close:
+            return
+        reason = p.diagnostic
+        p.attention_close_attempts += 1
+        self.store.save(p)
+        try:
+            if p.mode == "cards" or p.preview_retired:
+                await self._close_retained_parts(p)
+            else:
+                await self._close(p, card=card, preserve=p.mode == "text")
+        except RateLimited as exc:
+            p.retry_after = self.clock() + exc.retry_after
+        except Unavailable:
+            p.seal = "unknown"
+            p.attention_close_attempts = 3
+        finally:
+            p.diagnostic = reason
+            if p.seal != "closed":
+                p.retry_after = max(p.retry_after, self.clock() + 2 ** p.attention_close_attempts)
+            self.store.save(p)
+
+    async def _close(self, p: Phase, *, card=None, preserve=False):
         if p.seal == "closed" or not p.card_id:
             return
-        if card is None:
+        if card is None and not preserve:
             try:
                 card = self._render(p)
             except CardBudgetExceeded:
@@ -491,7 +551,8 @@ class Engine:
         p.seal = "unknown"
         self.store.save(p)
         try:
-            seq = await self.transport.close(p.identity.route, Ref(p.card_id, p.message_id), p.sequence, card=card)
+            ref = Ref(p.card_id, p.message_id, kept_projection_hash=p.kept_projection_hash)
+            seq = await self.transport.close(p.identity.route, ref, p.sequence, card=card)
             if isinstance(seq, int) and seq > p.sequence:
                 p.sequence = seq
             p.seal = "closed"
@@ -540,28 +601,68 @@ class Engine:
         else:
             # A bound, unwritten first part is the original streamed preview.
             if part["card_id"]:
-                p.sequence += 1
-                part["sequence"] = p.sequence
+                part["sequence"] = max(part["sequence"], p.sequence if i == 0 else 0) + 1
+                if i == 0:
+                    p.sequence = part["sequence"]
             part["attempted"] = True
             self.store.save(p)
             try:
                 if part["card_id"]:
                     ref = Ref(part["card_id"], part["message_id"])
-                    seq = await self.transport.update(route, ref, card, p.sequence)
-                    if isinstance(seq, int) and seq > p.sequence:
-                        part["sequence"] = p.sequence = seq
-                    part["write_ack"] = True
+                    seq = await self.transport.update(route, ref, card, part["sequence"])
+                    if isinstance(seq, int) and seq > part["sequence"]:
+                        part["sequence"] = seq
+                        if i == 0:
+                            p.sequence = seq
+                    part["ack_hash"] = fingerprint(card)
                     self.store.save(p)
                     return ref
                 ref = await self.transport.create(route, card, key)
             except RateLimited:
                 part["attempted"] = False
                 raise
-        part.update(card_id=ref.card_id, message_id=ref.message_id, write_ack=True)
+        part.update(card_id=ref.card_id, message_id=ref.message_id, ack_hash=ref.render_hash)
         if i == 0:
             p.card_id, p.message_id, p.create_attempted = ref.card_id, ref.message_id, True
+        if ref.render_hash != fingerprint(card):
+            # Bind the original card first. Repair it in place, never POST a
+            # second message for an entity carrying another snapshot.
+            part["attempted"] = False
+            self.store.save(p)
+            return await self._write_part(p, i, part, card)
         self.store.save(p)
         return ref
+
+    async def _seal_part(self, p, i, part, card):
+        ref = Ref(part["card_id"], part["message_id"], kept_projection_hash=part.get("projection_hash", ""))
+        seq = max(part["sequence"], p.sequence if i == 0 else 0) + 1
+        part["sequence"] = seq
+        if i == 0:
+            p.sequence = seq
+        self.store.save(p)
+        try:
+            actual = await self.transport.close(p.identity.route, ref, seq, card=card)
+        except RateLimited as exc:
+            p.retry_after = self.clock() + exc.retry_after
+        except (Rejected, UnknownOutcome):
+            pass
+        else:
+            if isinstance(actual, int) and actual > seq:
+                part["sequence"] = actual
+                if i == 0:
+                    p.sequence = actual
+            part["sealed"] = True
+        self.store.save(p)
+
+    async def _close_retained_parts(self, p):
+        # A mixed card/text reply keeps its original part numbering. Never
+        # substitute the complete answer or a retirement notice on these cards.
+        retained = [(i, part) for i, part in enumerate(p.parts) if part.get("card_id")]
+        for i, part in retained:
+            if not part["sealed"]:
+                card = self._part_card(p, part["text"], i, part.get("total", len(p.parts)))
+                await self._seal_part(p, i, part, card)
+        p.seal = "closed" if all(part["sealed"] for _, part in retained) else "unknown"
 
     async def _cards(self, p: Phase):
         cards = None
@@ -578,48 +679,58 @@ class Engine:
             if part["verified"] and part["sealed"]:
                 continue
             try:
-                card = None
-                if not part["attempted"]:
-                    card = cards[i] if cards else self._part_card(p, part["text"], i, len(p.parts))
-                ref = await self._write_part(p, i, part, card)
-            except RateLimited:
-                raise
-            except (Rejected, CardBudgetExceeded):
+                card = cards[i] if cards else self._part_card(p, part["text"], i, len(p.parts))
+            except CardBudgetExceeded:
+                if part["attempted"]:
+                    raise UnknownOutcome("cannot reconstruct bound part")
                 return await self._remaining_text(p, i)
-
-            # A lost create/update/close ACK is reconciled on the same
-            # message. Read failures must never trigger a second delivery.
-            observed = await self.transport.read(route, ref)
-            verdict = self._verify(p, observed, part["text"], final_ack=part.get("write_ack", False))
-            if verdict is ReadbackVerdict.MISMATCH:
-                if i == 0 and not part["verified"] and p.update_attempts < 3:
-                    p.update_attempts += 1
-                    part["write_ack"] = False
-                    part["attempted"] = False  # retry the in-place update only
-                p.delivery, p.diagnostic = "unknown", "part_readback_mismatch"
-                return
-            if verdict is ReadbackVerdict.PROJECTION_UNCERTAIN:
-                part["diagnostic"] = p.diagnostic
-            part["verified"] = True
-            if not observed.closed:
-                # A full-card seal fallback must never replace a part with
-                # the entire oversized reply, including after a restart.
-                if card is None:
-                    card = self._part_card(p, part["text"], i, len(p.parts))
-                if i == 0:
-                    p.seal = "open"
-                    await self._close(p, card=card)
-                    part["sequence"] = p.sequence
-                    if p.seal != "closed":
-                        return
-                else:
-                    part["sequence"] += 1
+            if part["verified"]:
+                # A close ACK may have been lost. Only inspect closure, never
+                # re-validate or resend settled content.
+                ref = Ref(part["card_id"], part["message_id"])
+                try:
+                    closure = await self.transport.read(route, ref)
+                except RateLimited as exc:
+                    p.retry_after = self.clock() + exc.retry_after
+                    continue
+                except (Rejected, UnknownOutcome):
+                    continue
+                if closure.route != route:
+                    raise Conflict("closure read-back belongs to another route")
+                part["sealed"] = closure.closed
+            else:
+                try:
+                    ref = await self._write_part(p, i, part, card)
+                except RateLimited:
+                    raise
+                except Rejected:
+                    return await self._remaining_text(p, i)
+                observed = await self.transport.read(route, ref)
+                verdict = self._verify(p, observed, part["text"],
+                                       final_ack=part.get("ack_hash") == fingerprint(card))
+                if verdict is ReadbackVerdict.MISMATCH:
+                    if i == 0 and p.update_attempts < 3:
+                        p.update_attempts += 1
+                        part["ack_hash"] = ""
+                        part["attempted"] = False
+                    p.delivery, p.diagnostic = "unknown", "part_readback_mismatch"
+                    return
+                if verdict in (ReadbackVerdict.UNVERIFIABLE, ReadbackVerdict.PROJECTION_UNCERTAIN):
+                    part["projection_hash"] = digest(part["ack_hash"] + observed.body)
+                    part["diagnostic"] = p.diagnostic
+                if verdict is ReadbackVerdict.UNVERIFIABLE:
+                    p.delivery = "attention"
+                    part["sealed"] = observed.closed
+                    p.seal = "unknown"
                     self.store.save(p)
-                    seq = await self.transport.close(route, ref, part["sequence"], card=card)
-                    if isinstance(seq, int) and seq > part["sequence"]:
-                        part["sequence"] = seq
-            part["sealed"] = True
+                    return await self._attention_close(p)
+                part["verified"], part["sealed"] = True, observed.closed
+            if not part["sealed"]:
+                await self._seal_part(p, i, part, card)
             self.store.save(p)
+        if not all(part["sealed"] for part in p.parts):
+            p.delivery, p.seal, p.diagnostic = "unknown", "unknown", "part_seal_pending"
+            return
         p.delivery, p.seal = "confirmed", "closed"
         p.diagnostic = next((part["diagnostic"] for part in p.parts if part.get("diagnostic")),
                             "multi_card_continuation_confirmed")
@@ -629,7 +740,9 @@ class Engine:
         """Keep the settled card prefix and send only the rejected suffix."""
         if index:
             p.preview_retired = True
-            p.seal = "closed"
+            for part in p.parts[:index]:
+                part["total"] = len(p.parts)
+            p.seal = "closed" if all(part["sealed"] for part in p.parts[:index]) else "unknown"
             remainder = "".join(part["text"] for part in p.parts[index:])
             p.parts[index:] = [dict(text=text, attempted=False, message_id="", verified=False)
                                for text in chunks(remainder)]
@@ -674,17 +787,21 @@ class Engine:
                         raise
                     except Rejected:
                         p.delivery, p.diagnostic = "attention", "text_rejected"
+                        await self._attention_close(p)
                         return
                     self.store.save(p)
             observation = await self.transport.read_text(p.identity.route, part["message_id"])
             if self._verify(p, observation, part["text"]) is not ReadbackVerdict.VERIFIED:
                 p.delivery, p.diagnostic = "attention", "text_readback_mismatch"
+                await self._attention_close(p)
                 return
             part["verified"] = True
             self.store.save(p)
         # Every text part is settled. A cosmetic retirement failure must
         # never put the body back into the send queue.
         p.delivery = "confirmed"
+        if p.preview_retired and any(part.get("card_id") for part in p.parts):
+            return await self._close_retained_parts(p)
         if not p.card_id or (p.seal == "closed" and p.preview_retired):
             p.seal = "closed"
             return
@@ -718,6 +835,8 @@ class Engine:
         if self._verify(p, observation, p.body) is not ReadbackVerdict.VERIFIED:
             raise Conflict("candidate receipt does not match exact current content")
         p.card_id, p.message_id = ref.card_id, ref.message_id
+        p.last_render_hash, p.final_ack_hash, p.kept_projection_hash = ref.render_hash, "", ""
+        p.seal = "closed" if observation.closed else "open"
         p.delivery = "confirmed" if p.terminal else "pending"
         self.store.save(p)
 
