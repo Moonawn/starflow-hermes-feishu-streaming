@@ -1337,51 +1337,87 @@ def feishu_markdown_projection(text: str) -> str:
     return ("\n" if table_first or re.match(r"^#{1,6} \S", text) else "") + projected
 
 
+_BLOCKQUOTE_LEAD = re.compile(r"^[ \t]*(?:>|&gt;)+[ \t]*", re.MULTILINE)
+
+
 def _is_md_block_line(line: str) -> bool:
     s = line.strip()
     if not s:
         return False
     return (
         bool(re.match(r"^#{1,6} \S", s))
-        or s.startswith(">")
+        or s.startswith((">", "&gt;", "<quote>", "</quote>"))
         or (s.startswith("|") and s.endswith("|"))
         or s in {"---", "<hr>", "<hr/>", "<hr />"}
         or bool(re.match(r"^(?:[-+*]|\d+[.)]) \S", s))
     )
 
 
-def _canonical_feishu_prose_lines(part: str) -> list[str]:
+def _canonical_feishu_prose_lines(
+    part: str,
+    *,
+    strip_blockquote_prefix: bool = False,
+    known_block_lines: frozenset[str] = frozenset(),
+) -> list[str]:
     """Normalize only lossless Feishu CardKit AST layout rewrites on prose lines.
 
     Preserves every word, digit, CJK character, punctuation, table cell value,
-    heading/list/blockquote prefix, ordinary paragraph-to-paragraph blank lines,
-    and ordering verbatim; only normalizes:
+    URL, ordinary paragraph-to-paragraph blank lines, and ordering verbatim;
+    only normalizes:
     - blank-line insertion/removal adjacent to Markdown block constructs
       (headings, > blockquotes, pipe tables, lists, ---/<hr>, and segment edges)
     - standalone horizontal rule ``---`` <-> ``<hr>``
-    - pipe-table alignment rule dash expansion (``|---|`` <-> ``| -------- |``)
+    - pipe-table alignment delimiter row expansion/colon shifts (preserving exact column count)
+    - standalone empty blockquote markers (``>`` / ``&gt;``) and Feishu blockquote
+      marker escaping/stripping (``> text`` / ``>text`` / ``&gt; text`` / ``<quote>``)
     """
     raw_lines = [raw.rstrip() for raw in part.splitlines()]
-    # Normalize standalone block tokens first.
     norm: list[str] = []
+    block_flags: list[bool] = []
     for line in raw_lines:
         stripped = line.strip()
         if not stripped:
             norm.append("")
-        elif stripped in {"---", "<hr>", "<hr/>", "<hr />"}:
+            block_flags.append(False)
+            continue
+        # Standalone empty blockquote marker (e.g. ">" or "&gt;") acts as a
+        # blank paragraph separator inside a blockquote in Feishu CardKit AST.
+        if stripped in {">", "&gt;", "<quote>", "</quote>"}:
+            norm.append("")
+            block_flags.append(True)
+            continue
+        if stripped in {"---", "<hr>", "<hr/>", "<hr />"}:
             norm.append("<hr>")
-        elif stripped.startswith("|") and stripped.endswith("|"):
+            block_flags.append(True)
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
             cells = [c.strip() for c in stripped[1:-1].split("|")]
             if cells and all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
-                canon_cells = [
-                    (":" if c.startswith(":") else "") + "---" + (":" if c.endswith(":") else "")
-                    for c in cells
-                ]
-                norm.append("| " + " | ".join(canon_cells) + " |")
-            else:
-                norm.append(line)
-        else:
+                # Feishu CardKit may drop or add alignment colons (e.g. --- vs ---:
+                # vs :--------) on table separator rows while keeping column count
+                # and every header/data cell verbatim.
+                norm.append("| " + " | ".join("---" for _ in cells) + " |")
+                block_flags.append(True)
+                continue
             norm.append(line)
+            block_flags.append(True)
+            continue
+        is_block = _is_md_block_line(line)
+        cleaned = line
+        if cleaned.startswith("<quote>"):
+            cleaned = cleaned[len("<quote>"):].lstrip()
+            is_block = True
+        if cleaned.endswith("</quote>"):
+            cleaned = cleaned[:-len("</quote>")].rstrip()
+            is_block = True
+        if _BLOCKQUOTE_LEAD.match(cleaned):
+            is_block = True
+            body_part = _BLOCKQUOTE_LEAD.sub("", cleaned, count=1)
+            cleaned = body_part if strip_blockquote_prefix else ("> " + body_part)
+        elif known_block_lines and cleaned in known_block_lines:
+            is_block = True
+        norm.append(cleaned)
+        block_flags.append(is_block)
 
     # Collapse blank lines ONLY when adjacent to a Markdown block construct or
     # segment boundary (e.g. code fence edge); keep ordinary paragraph-to-paragraph
@@ -1392,12 +1428,13 @@ def _canonical_feishu_prose_lines(part: str) -> list[str]:
         if line != "":
             out.append(line)
             continue
-        # Find nearest previous and next non-empty lines
-        prev_ne = next((norm[j] for j in range(i - 1, -1, -1) if norm[j] != ""), None)
-        next_ne = next((norm[j] for j in range(i + 1, n) if norm[j] != ""), None)
-        if prev_ne is None or next_ne is None:
+        if block_flags[i]:
             continue
-        if _is_md_block_line(prev_ne) or _is_md_block_line(next_ne):
+        prev_idx = next((j for j in range(i - 1, -1, -1) if norm[j] != ""), None)
+        next_idx = next((j for j in range(i + 1, n) if norm[j] != ""), None)
+        if prev_idx is None or next_idx is None:
+            continue
+        if block_flags[prev_idx] or block_flags[next_idx]:
             continue
         if not out or out[-1] != "":
             out.append("")
@@ -1446,9 +1483,65 @@ def feishu_card_content_equivalent(observed: str, expected: str) -> bool:
             return False
 
     for ep, op in zip(exp_prose, obs_prose):
-        if _canonical_feishu_prose_lines(op) != _canonical_feishu_prose_lines(ep):
-            return False
+        if _canonical_feishu_prose_lines(op) == _canonical_feishu_prose_lines(ep):
+            continue
+        # Feishu CardKit 2.0 user_card_content may strip or unwrap leading ">"
+        # blockquote markers while keeping every word of the quoted text verbatim.
+        if _BLOCKQUOTE_LEAD.search(ep):
+            quoted_bodies = frozenset(
+                _BLOCKQUOTE_LEAD.sub("", raw.rstrip(), count=1)
+                for raw in ep.splitlines()
+                if _BLOCKQUOTE_LEAD.match(raw.rstrip()) and raw.strip() not in {">", "&gt;"}
+            )
+            if (_canonical_feishu_prose_lines(op, strip_blockquote_prefix=True, known_block_lines=quoted_bodies)
+                    == _canonical_feishu_prose_lines(ep, strip_blockquote_prefix=True, known_block_lines=quoted_bodies)):
+                continue
+        return False
     return True
+
+
+def describe_feishu_readback_mismatch(observed: str, expected: str) -> str:
+    """Return a zero-content structural summary of the first readback difference."""
+    def _kind(line: str) -> str:
+        s = line.strip()
+        if not s:
+            return "blank"
+        if s in {"---", "<hr>", "<hr/>", "<hr />"}:
+            return "hr"
+        if re.match(r"^#{1,6} ", s):
+            return "heading"
+        if s.startswith((">", "&gt;", "<quote>")):
+            return "blockquote"
+        if s.startswith("|") and s.endswith("|"):
+            cells = [c.strip() for c in s[1:-1].split("|")]
+            if cells and all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
+                return "table_sep"
+            return "table_row"
+        if re.match(r"^(?:[-+*]|\d+[.)]) ", s):
+            return "list"
+        if s.startswith("```"):
+            return "fence"
+        if "](" in s or "<a " in s:
+            return "link"
+        return "para"
+
+    exp_lines = _canonical_feishu_prose_lines(expected, strip_blockquote_prefix=bool(_BLOCKQUOTE_LEAD.search(expected)))
+    obs_lines = _canonical_feishu_prose_lines(observed, strip_blockquote_prefix=bool(_BLOCKQUOTE_LEAD.search(expected)))
+    diff_idx = -1
+    exp_k = obs_k = "eof"
+    for i in range(max(len(exp_lines), len(obs_lines))):
+        el = exp_lines[i] if i < len(exp_lines) else None
+        ol = obs_lines[i] if i < len(obs_lines) else None
+        if el != ol:
+            diff_idx = i
+            exp_k = _kind(el) if el is not None else "eof"
+            obs_k = _kind(ol) if ol is not None else "eof"
+            break
+    return (
+        f"exp_len={len(expected)} obs_len={len(observed)} "
+        f"exp_lines={len(exp_lines)} obs_lines={len(obs_lines)} "
+        f"diff_idx={diff_idx} exp_kind={exp_k} obs_kind={obs_k}"
+    )
 
 
 def fingerprint(card: dict) -> str:

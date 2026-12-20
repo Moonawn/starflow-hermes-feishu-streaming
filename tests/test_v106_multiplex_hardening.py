@@ -1035,6 +1035,70 @@ class StreamResilienceRegressionTests(unittest.TestCase):
         self.assertFalse(feishu_card_content_equivalent(observed_ok.replace("42", "43"), expected))
         self.assertFalse(feishu_card_content_equivalent(observed_ok.replace("- 第二条", ""), expected))
 
+    def test_feishu_card_content_equivalent_handles_aligned_tables_and_blockquote_variants(self):
+        from moonawn_feishu.render import describe_feishu_readback_mismatch, feishu_card_content_equivalent
+        expected = (
+            "前一段普通正文。\n\n"
+            "第二段普通正文。\n\n"
+            "| 方向 | 数量 | 说明 |\n"
+            "|---|---:|---|\n"
+            "| 展示 | 5条 | 视觉为主 |\n\n"
+            "> 这一身挺好看的。\n"
+            ">\n"
+            "> 这个外套在哪里买？\n\n"
+            "---\n\n"
+            "结尾总结。"
+        )
+        # Variant 1: Feishu drops right-alignment colon and empty ">" marker
+        obs_v1 = (
+            "前一段普通正文。\n\n"
+            "第二段普通正文。\n"
+            "| 方向 | 数量 | 说明 |\n"
+            "| -------- | -------- | -------- |\n"
+            "| 展示 | 5条 | 视觉为主 |\n"
+            "> 这一身挺好看的。\n\n"
+            "> 这个外套在哪里买？\n"
+            "<hr>\n"
+            "结尾总结。"
+        )
+        # Variant 2: Feishu adds left-alignment colons and escapes ">" to "&gt;"
+        obs_v2 = (
+            "前一段普通正文。\n\n"
+            "第二段普通正文。\n"
+            "| 方向 | 数量 | 说明 |\n"
+            "| :-------- | --------: | :-------- |\n"
+            "| 展示 | 5条 | 视觉为主 |\n"
+            "&gt; 这一身挺好看的。\n"
+            "&gt; 这个外套在哪里买？\n"
+            "<hr>\n"
+            "结尾总结。"
+        )
+        # Variant 3: Feishu unwraps ">" markers into plain quoted paragraphs
+        obs_v3 = (
+            "前一段普通正文。\n\n"
+            "第二段普通正文。\n"
+            "| 方向 | 数量 | 说明 |\n"
+            "| -------- | -------- | -------- |\n"
+            "| 展示 | 5条 | 视觉为主 |\n"
+            "这一身挺好看的。\n\n"
+            "这个外套在哪里买？\n"
+            "<hr>\n"
+            "结尾总结。"
+        )
+        self.assertTrue(feishu_card_content_equivalent(obs_v1, expected))
+        self.assertTrue(feishu_card_content_equivalent(obs_v2, expected))
+        self.assertTrue(feishu_card_content_equivalent(obs_v3, expected))
+        # Ordinary paragraph joining MUST still fail!
+        self.assertFalse(feishu_card_content_equivalent(obs_v1.replace("前一段普通正文。\n\n第二段", "前一段普通正文。\n第二段"), expected))
+        # Mutated table cell or quoted text MUST still fail!
+        self.assertFalse(feishu_card_content_equivalent(obs_v1.replace("5条", "6条"), expected))
+        self.assertFalse(feishu_card_content_equivalent(obs_v3.replace("外套", "夹克"), expected))
+        # Mismatch diagnostic summary must be structural only (zero user text leaked)
+        diag = describe_feishu_readback_mismatch(obs_v1.replace("5条", "6条"), expected)
+        self.assertIn("table_row", diag)
+        self.assertNotIn("外套", diag)
+        self.assertNotIn("视觉为主", diag)
+
     def test_synthetic_non_feishu_reply_to_is_sanitized_on_native_send_only(self):
         from moonawn_feishu.plugin import _is_synthetic_reply_id, adapter_class
 

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from dataclasses import replace
 
 from .model import Conflict, Event, Identity, Phase, Route, digest
-from .render import (CardBudgetExceeded, body_text, card_chunks, chunks, feishu_card_content_equivalent,
+from .render import (CardBudgetExceeded, body_text, card_chunks, chunks,
+                     describe_feishu_readback_mismatch, feishu_card_content_equivalent,
                      feishu_markdown_projection, fingerprint, flow_frame_hash, opening_phrase,
                      public_snapshot, render, structure_fingerprint)
 from .store import Store
@@ -17,6 +19,7 @@ from .transport import (Observation, RateLimited, Ref, Rejected, StreamSessionEx
                         Transport, Unavailable, UnknownOutcome)
 
 STREAM_RENEW_AGE_SECONDS = 540.0
+logger = logging.getLogger(__name__)
 
 
 class Engine:
@@ -85,6 +88,9 @@ class Engine:
                 or feishu_card_content_equivalent(observation.body, text)):
             p.diagnostic = "markdown_projection_verified"
             return True
+        if observation.projection == "feishu_card":
+            logger.warning("CardKit readback mismatch: %s",
+                           describe_feishu_readback_mismatch(observation.body, text))
         return False
 
     async def sync(self, key: str) -> Phase:
