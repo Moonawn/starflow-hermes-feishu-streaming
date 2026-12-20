@@ -1126,6 +1126,64 @@ class StreamResilienceRegressionTests(unittest.TestCase):
         self.assertFalse(feishu_card_content_equivalent(observed.replace("16条", "15条"), expected, allow_layout_whitespace=True))
         self.assertFalse(feishu_card_content_equivalent(observed.replace("不一定作为对外栏目名。", ""), expected, allow_layout_whitespace=True))
 
+    def test_studio_readback_accepts_feishu_link_and_inline_ast_rewrites_while_rejecting_content_drift(self):
+        from moonawn_feishu.render import feishu_card_content_equivalent
+
+        expected = "\n".join([
+            "已经整理好了。",
+            "",
+            "**[项目｜知识库首页](https://example.com/wiki/DocToken001?a=1&b=2)**",
+            "",
+            "| 内容类型 | 数量 | 核心验证 |",
+            "|---|---:|---|",
+            "| 基础展示 | 5 | 核心吸引力 |",
+            "| **合计** | **16** | **首轮测试候选** |",
+            "",
+            "- [案例分析](https://example.com/wiki/DocToken002)负责积累外部案例。",
+            "- 保留代码片段 `foo_bar &amp; baz` 原样不改。",
+            "- 直接链接 https://example.com/wiki/DocToken003 可访问。",
+            "",
+            "---",
+            "",
+            "**它最终应该积累的是我们自己的创作能力和判断能力。**",
+        ])
+        # Variant 1: Feishu CardKit AST moves bold inside link "[**label**](url)",
+        # expands table separators, HTML-escapes & in URL, turns "-" into "*",
+        # autolinks bare URL, converts "---" to "<hr>", and swaps ** to __.
+        obs_v1 = "\n".join([
+            "已经整理好了。",
+            "[**项目｜知识库首页**](https://example.com/wiki/DocToken001?a=1&amp;b=2)",
+            "| 内容类型 | 数量 | 核心验证 |",
+            "| -------- | -------- | -------- |",
+            "| 基础展示 | 5 | 核心吸引力 |",
+            "| **合计** | **16** | **首轮测试候选** |",
+            "* [案例分析](https://example.com/wiki/DocToken002)负责积累外部案例。",
+            "* 保留代码片段 `foo_bar &amp; baz` 原样不改。",
+            "* 直接链接 [https://example.com/wiki/DocToken003](https://example.com/wiki/DocToken003) 可访问。",
+            "<hr>",
+            "__它最终应该积累的是我们自己的创作能力和判断能力。__",
+        ])
+        # Variant 2: Feishu renders link as HTML <a href="..."> or drops outer bold on link.
+        obs_v2 = obs_v1.replace(
+            "[**项目｜知识库首页**](https://example.com/wiki/DocToken001?a=1&amp;b=2)",
+            '<a href="https://example.com/wiki/DocToken001?a=1&amp;b=2"><b>项目｜知识库首页</b></a>',
+        )
+        obs_v3 = obs_v1.replace(
+            "[**项目｜知识库首页**](https://example.com/wiki/DocToken001?a=1&amp;b=2)",
+            "[项目｜知识库首页](https://example.com/wiki/DocToken001?a=1&b=2)",
+        )
+        self.assertTrue(feishu_card_content_equivalent(obs_v1, expected, allow_layout_whitespace=True))
+        self.assertTrue(feishu_card_content_equivalent(obs_v2, expected, allow_layout_whitespace=True))
+        self.assertTrue(feishu_card_content_equivalent(obs_v3, expected, allow_layout_whitespace=True))
+
+        # Any URL drift, link label drift, table number drift, inline code drift,
+        # or trailing truncation MUST still fail verification.
+        self.assertFalse(feishu_card_content_equivalent(obs_v1.replace("DocToken001", "DocToken009"), expected, allow_layout_whitespace=True))
+        self.assertFalse(feishu_card_content_equivalent(obs_v1.replace("知识库首页", "知识库"), expected, allow_layout_whitespace=True))
+        self.assertFalse(feishu_card_content_equivalent(obs_v1.replace("**16**", "**15**"), expected, allow_layout_whitespace=True))
+        self.assertFalse(feishu_card_content_equivalent(obs_v1.replace("`foo_bar &amp; baz`", "`foo_bar & baz`"), expected, allow_layout_whitespace=True))
+        self.assertFalse(feishu_card_content_equivalent(obs_v1.replace("和判断能力。", ""), expected, allow_layout_whitespace=True))
+
     def test_synthetic_non_feishu_reply_to_is_sanitized_on_native_send_only(self):
         from moonawn_feishu.plugin import _is_synthetic_reply_id, adapter_class
 

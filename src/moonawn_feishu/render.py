@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from html import escape
+from html import escape, unescape
 from copy import deepcopy
 import re
 import math
@@ -1443,6 +1443,72 @@ def _canonical_feishu_prose_lines(
     return out
 
 
+_INLINE_CODE_RE = re.compile(r"(`+)([^`]+?)\1")
+_HTML_LINK_RE = re.compile(r"""<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>(.*?)</a>""", re.IGNORECASE | re.DOTALL)
+_MD_LINK_RE = re.compile(r'\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)')
+_AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
+_HTML_STYLE_TAG_RE = re.compile(r"</?(?:b|strong|i|em|s|del)>", re.IGNORECASE)
+_ESC_PUNCT_RE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|>~])")
+_ITALIC_STAR_RE = re.compile(r"(?<!\w)\*([^\s*](?:[^*]*[^\s*])?)\*(?!\w)")
+
+
+def _strip_inline_md_style(text: str) -> str:
+    text = _HTML_STYLE_TAG_RE.sub("", text)
+    text = text.replace("**", "").replace("__", "").replace("~~", "")
+    return _ITALIC_STAR_RE.sub(r"\1", text)
+
+
+def _canonical_prose_semantic(part: str, *, strip_blockquote_prefix: bool = False) -> str:
+    """Extract lossless semantic prose tokens invariant to Feishu CardKit 2.0 AST rewrites.
+
+    Preserves 100% of every word, CJK character, digit, exact inline code span,
+    exact table cell value, and both visible label and exact URL of every link in
+    order. Ignores only pure Markdown/HTML formatting serialization differences
+    such as ``**[label](url)**`` <-> ``[**label**](url)`` <-> ``<a href="url">label</a>``,
+    bullet/emphasis delimiter variants, HTML entity escaping, backslash punctuation
+    escapes, table rule padding, ``<hr>`` <-> ``---``, and blank-line shifts.
+    """
+    lines = _canonical_feishu_prose_lines(part, strip_blockquote_prefix=strip_blockquote_prefix)
+    out: list[str] = []
+    for line in lines:
+        if not line:
+            continue
+        code_spans: list[str] = []
+
+        def _stash_code(m: re.Match[str]) -> str:
+            idx = len(code_spans)
+            code_spans.append(m.group(0))
+            return f"\x01CODE{idx}\x01"
+
+        work = _INLINE_CODE_RE.sub(_stash_code, line)
+        # Normalize line-leading list markers while keeping heading/table structure.
+        work = re.sub(r"^[ \t]*[-+*][ \t]+", "- ", work)
+        work = re.sub(r"^[ \t]*(\d+)[.)][ \t]+", r"\1. ", work)
+        work = unescape(work)
+        work = _ESC_PUNCT_RE.sub(r"\1", work)
+
+        def _norm_html_link(m: re.Match[str]) -> str:
+            url = "".join(m.group(1).split())
+            lbl = "".join(_strip_inline_md_style(m.group(2)).split())
+            return url if (not lbl or lbl == url) else f"{lbl}\x00{url}"
+
+        def _norm_md_link(m: re.Match[str]) -> str:
+            url = "".join(m.group(2).split())
+            lbl = "".join(_strip_inline_md_style(m.group(1)).split())
+            return url if (not lbl or lbl == url) else f"{lbl}\x00{url}"
+
+        work = _HTML_LINK_RE.sub(_norm_html_link, work)
+        work = _MD_LINK_RE.sub(_norm_md_link, work)
+        work = _AUTOLINK_RE.sub(r"\1", work)
+        work = _strip_inline_md_style(work)
+        work = "".join(work.split())
+        if code_spans:
+            for idx, raw_code in enumerate(code_spans):
+                work = work.replace(f"\x01CODE{idx}\x01", raw_code)
+        out.append(work)
+    return "".join(out)
+
+
 def _canonical_prose_nonws(part: str, *, strip_blockquote_prefix: bool = False) -> str:
     """Extract exact non-whitespace prose characters after lossless Feishu AST normalization.
 
@@ -1520,7 +1586,8 @@ def feishu_card_content_equivalent(
                     == _canonical_feishu_prose_lines(ep, strip_blockquote_prefix=True, known_block_lines=quoted_bodies)):
                 continue
         if allow_layout_whitespace:
-            if _canonical_prose_nonws(op, strip_blockquote_prefix=has_bq) == _canonical_prose_nonws(ep, strip_blockquote_prefix=has_bq):
+            if (_canonical_prose_nonws(op, strip_blockquote_prefix=has_bq) == _canonical_prose_nonws(ep, strip_blockquote_prefix=has_bq)
+                    or _canonical_prose_semantic(op, strip_blockquote_prefix=has_bq) == _canonical_prose_semantic(ep, strip_blockquote_prefix=has_bq)):
                 continue
         return False
     return True
