@@ -9,8 +9,7 @@ from dataclasses import replace
 
 from .model import Conflict, Event, Identity, Phase, Route, digest
 from .render import (CardBudgetExceeded, body_text, card_chunks, chunks,
-                     describe_feishu_readback_mismatch, feishu_card_content_equivalent,
-                     feishu_markdown_projection, fingerprint, flow_frame_hash, opening_phrase,
+                     ReadbackVerdict, verify_feishu_card_readback, fingerprint, flow_frame_hash, opening_phrase,
                      public_snapshot, render, structure_fingerprint)
 from .store import Store
 from .diagnostics import measure, observe
@@ -75,27 +74,29 @@ class Engine:
         p = self.phases.get(identity.key)
         return bool(p and p.delivery == "confirmed" and p.terminal and p.content_hash == digest(exact_text))
 
-    def _verify(self, p: Phase, observation: Observation, text: str) -> bool:
+    def _verify(self, p: Phase, observation: Observation, text: str,
+                *, final_ack=False) -> ReadbackVerdict:
         if observation.route != p.identity.route:
             p.delivery = "attention"
             p.diagnostic = "readback_identity_mismatch"
             self.store.save(p)
             raise Conflict("read-back belongs to another route")
         if observation.body == text:
-            return True
-        if observation.projection == "feishu_card" and (
-                observation.body == feishu_markdown_projection(text)
-                or feishu_card_content_equivalent(
-                    observation.body,
-                    text,
-                    allow_layout_whitespace=(p.header.get("header_mode") == "studio"),
-                )):
+            return ReadbackVerdict.VERIFIED
+        if observation.projection != "feishu_card":
+            return ReadbackVerdict.MISMATCH
+        studio = p.header.get("header_mode") == "studio"
+        result = verify_feishu_card_readback(
+            observation.body, text, allow_layout_whitespace=studio,
+            allow_projection_uncertain=studio and final_ack and p.terminal == "final",
+        )
+        if result.verdict is ReadbackVerdict.VERIFIED:
             p.diagnostic = "markdown_projection_verified"
-            return True
-        if observation.projection == "feishu_card":
-            logger.warning("CardKit readback mismatch: %s",
-                           describe_feishu_readback_mismatch(observation.body, text))
-        return False
+        else:
+            logger.warning("CardKit readback: %s", result.summary)
+            if result.verdict is ReadbackVerdict.PROJECTION_UNCERTAIN:
+                p.diagnostic = f"projection_uncertain_kept:{result.branch}"
+        return result.verdict
 
     async def sync(self, key: str) -> Phase:
         # Recovery and coalescing workers can outlive their originating task.
@@ -198,20 +199,21 @@ class Engine:
             self._live_previews.discard(p.identity.key)
         if terminal_frame and p.card_id and not write_first:
             observed = await self.transport.read(route, ref)
-            if self._verify(p, observed, p.body):
+            # Recovery may use a previous final ACK only for the same frozen
+            # render. A preview ACK or an attempted write is insufficient.
+            try:
+                expected_card = self._render(p)
+                expected_hash = fingerprint(expected_card)
+            except CardBudgetExceeded:
+                expected_card = expected_hash = None
+            final_ack = bool(expected_hash and p.last_render_hash == expected_hash)
+            if self._verify(p, observed, p.body, final_ack=final_ack) is not ReadbackVerdict.MISMATCH:
                 p.delivery = "confirmed"
                 if current_trace():
                     current_trace().mark('confirmed')
-                if observed.closed:
-                    p.seal = "closed"
-                try:
-                    expected_card = self._render(p)
-                    expected_hash = fingerprint(expected_card)
-                except CardBudgetExceeded:
-                    await self._close(p)
-                    return
-                if observed.render_hash == expected_hash or p.last_render_hash == expected_hash:
-                    await self._close(p)
+                p.seal = "closed" if observed.closed else "open"
+                if expected_card is None or observed.render_hash == expected_hash or final_ack:
+                    await self._close(p, card=expected_card)
                     return
             else:
                 # An ACK or a cached render hash is not proof of the observed
@@ -312,12 +314,8 @@ class Engine:
                     p.diagnostic = "body_confirmed_final_style_budget_exhausted"
                     await self._close(p)
                 else:
-                    # A complete, identity-checked read above still differs
-                    # after bounded final writes. Feishu can rewrite Markdown
-                    # whitespace in user_card_content (notably fences/tables).
-                    # Do not weaken exactness or leave a spinner indefinitely:
-                    # retire this preview, then verify a single lossless text
-                    # delivery through the existing durable fallback outbox.
+                    # Only a hard mismatch exhausts the final-write budget.
+                    # Verify the replacement before retiring the original card.
                     p.mode = "text"
                     p.diagnostic = "final_projection_mismatch_text_fallback"
                     self.store.save(p)
@@ -381,7 +379,7 @@ class Engine:
                 if write_first:
                     # A rejected style change does not prove missing text.
                     observed = await self.transport.read(route, ref)
-                    if self._verify(p, observed, p.body):
+                    if self._verify(p, observed, p.body) is ReadbackVerdict.VERIFIED:
                         p.delivery = "confirmed"
                         if observed.closed:
                             p.seal = "closed"
@@ -419,14 +417,13 @@ class Engine:
             if current_trace():
                 current_trace().mark('final_card_ack')
             observation = await self.transport.read(route, ref)
-            if self._verify(p, observation, p.body):
+            if self._verify(p, observation, p.body, final_ack=True) is not ReadbackVerdict.MISMATCH:
                 p.delivery = "confirmed"
                 if current_trace():
                     current_trace().mark('confirmed')
-                if observation.closed:
-                    p.seal = "closed"
+                p.seal = "closed" if observation.closed else "open"
                 self.store.save(p)
-                await self._close(p)
+                await self._close(p, card=card)
             else:
                 p.delivery, p.diagnostic = "unknown", "final_readback_mismatch"
         elif text_snapshot != p.body:
@@ -480,15 +477,21 @@ class Engine:
         next(e for e in card["body"]["elements"] if e.get("element_id") == "answer")["content"] = text
         p.last_render_hash = fingerprint(card)
 
-    async def _close(self, p: Phase):
+    async def _close(self, p: Phase, *, card=None):
         if p.seal == "closed" or not p.card_id:
             return
+        if card is None:
+            try:
+                card = self._render(p)
+            except CardBudgetExceeded:
+                # A recovered oversized body can only be sealed via settings.
+                pass
         prior_seal = p.seal
         p.sequence += 1
         p.seal = "unknown"
         self.store.save(p)
         try:
-            seq = await self.transport.close(p.identity.route, Ref(p.card_id, p.message_id), p.sequence)
+            seq = await self.transport.close(p.identity.route, Ref(p.card_id, p.message_id), p.sequence, card=card)
             if isinstance(seq, int) and seq > p.sequence:
                 p.sequence = seq
             p.seal = "closed"
@@ -547,12 +550,14 @@ class Engine:
                     seq = await self.transport.update(route, ref, card, p.sequence)
                     if isinstance(seq, int) and seq > p.sequence:
                         part["sequence"] = p.sequence = seq
+                    part["write_ack"] = True
+                    self.store.save(p)
                     return ref
                 ref = await self.transport.create(route, card, key)
             except RateLimited:
                 part["attempted"] = False
                 raise
-        part.update(card_id=ref.card_id, message_id=ref.message_id)
+        part.update(card_id=ref.card_id, message_id=ref.message_id, write_ack=True)
         if i == 0:
             p.card_id, p.message_id, p.create_attempted = ref.card_id, ref.message_id, True
         self.store.save(p)
@@ -585,29 +590,39 @@ class Engine:
             # A lost create/update/close ACK is reconciled on the same
             # message. Read failures must never trigger a second delivery.
             observed = await self.transport.read(route, ref)
-            if not self._verify(p, observed, part["text"]):
+            verdict = self._verify(p, observed, part["text"], final_ack=part.get("write_ack", False))
+            if verdict is ReadbackVerdict.MISMATCH:
                 if i == 0 and not part["verified"] and p.update_attempts < 3:
                     p.update_attempts += 1
+                    part["write_ack"] = False
                     part["attempted"] = False  # retry the in-place update only
                 p.delivery, p.diagnostic = "unknown", "part_readback_mismatch"
                 return
+            if verdict is ReadbackVerdict.PROJECTION_UNCERTAIN:
+                part["diagnostic"] = p.diagnostic
             part["verified"] = True
             if not observed.closed:
+                # A full-card seal fallback must never replace a part with
+                # the entire oversized reply, including after a restart.
+                if card is None:
+                    card = self._part_card(p, part["text"], i, len(p.parts))
                 if i == 0:
-                    await self._close(p)
+                    p.seal = "open"
+                    await self._close(p, card=card)
                     part["sequence"] = p.sequence
                     if p.seal != "closed":
                         return
                 else:
                     part["sequence"] += 1
                     self.store.save(p)
-                    seq = await self.transport.close(route, ref, part["sequence"])
+                    seq = await self.transport.close(route, ref, part["sequence"], card=card)
                     if isinstance(seq, int) and seq > part["sequence"]:
                         part["sequence"] = seq
             part["sealed"] = True
             self.store.save(p)
         p.delivery, p.seal = "confirmed", "closed"
-        p.diagnostic = "multi_card_continuation_confirmed"
+        p.diagnostic = next((part["diagnostic"] for part in p.parts if part.get("diagnostic")),
+                            "multi_card_continuation_confirmed")
         self.store.save(p)
 
     async def _remaining_text(self, p, index):
@@ -625,20 +640,8 @@ class Engine:
         await self._text(p)
 
     async def _text(self, p: Phase):
-        # Retire a partial preview before the complete lossless text is sent.
-        # Never leave an earlier card falsely claiming to be the full answer.
-        if p.card_id and not p.preview_retired:
-            en = p.header.get("locale") == "en"
-            if en:
-                notice = "Full reply sent as text." if p.terminal == "final" else "Partial reply sent as text."
-            else:
-                notice = "完整答复改用分段文本发送。" if p.terminal == "final" else "已生成的部分改用文本发送。"
-            preview = replace(p, body=notice)
-            p.sequence += 1
-            self.store.save(p)
-            await self.transport.update(p.identity.route, Ref(p.card_id, p.message_id), self._render(preview), p.sequence)
-            p.preview_retired = True
-            self.store.save(p)
+        # A text handoff is committed only after every replacement part
+        # has an identity-checked, exact readback. Keep the preview until then.
         if not p.parts:
             p.parts = [{"text": text, "attempted": False, "message_id": "", "verified": False}
                        for text in chunks(p.body)]
@@ -674,21 +677,45 @@ class Engine:
                         return
                     self.store.save(p)
             observation = await self.transport.read_text(p.identity.route, part["message_id"])
-            if not self._verify(p, observation, part["text"]):
+            if self._verify(p, observation, part["text"]) is not ReadbackVerdict.VERIFIED:
                 p.delivery, p.diagnostic = "attention", "text_readback_mismatch"
                 return
             part["verified"] = True
             self.store.save(p)
+        # Every text part is settled. A cosmetic retirement failure must
+        # never put the body back into the send queue.
         p.delivery = "confirmed"
-        await self._close(p)
-        if not p.card_id:
+        if not p.card_id or (p.seal == "closed" and p.preview_retired):
             p.seal = "closed"
+            return
+        en = p.header.get("locale") == "en"
+        if en:
+            notice = "Full reply sent as text." if p.terminal == "final" else "Partial reply sent as text."
+        else:
+            notice = "完整答复改用分段文本发送。" if p.terminal == "final" else "已生成的部分改用文本发送。"
+        card = self._render(replace(p, body=notice))
+        if not p.preview_retired:
+            p.sequence += 1
+            self.store.save(p)
+            try:
+                seq = await self.transport.update(p.identity.route, Ref(p.card_id, p.message_id), card, p.sequence)
+            except RateLimited:
+                raise
+            except Rejected:
+                p.diagnostic = "text_confirmed_preview_retirement_rejected"
+                await self._close(p, card=card)
+                return
+            if isinstance(seq, int) and seq > p.sequence:
+                p.sequence = seq
+            p.preview_retired = True
+            self.store.save(p)
+        await self._close(p, card=card)
 
     async def adopt_card_receipt(self, key: str, ref: Ref):
         """Explicit reconciliation, never guessed from another chat's cache."""
         p = self.phases[key]
         observation = await self.transport.read(p.identity.route, ref)
-        if not self._verify(p, observation, p.body):
+        if self._verify(p, observation, p.body) is not ReadbackVerdict.VERIFIED:
             raise Conflict("candidate receipt does not match exact current content")
         p.card_id, p.message_id = ref.card_id, ref.message_id
         p.delivery = "confirmed" if p.terminal else "pending"

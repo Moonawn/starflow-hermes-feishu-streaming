@@ -25,6 +25,10 @@ from .transport import (Observation, RateLimited, Ref, Rejected, SequenceConflic
 logger = logging.getLogger(__name__)
 
 
+class _SettingsNotFound(Unavailable):
+    """Only a missing settings endpoint permits switching to a full-card seal."""
+
+
 @dataclass(frozen=True)
 class HTTPResult:
     status: int
@@ -192,11 +196,15 @@ class FeishuTransport:
         if code == 99992354 and path.startswith("/open-apis/im/v1/messages/") and (
                 method == "GET" or method == "POST" and path.endswith("/reply")):
             raise Unavailable("original message no longer available")
-        if response.status in {401, 403, 404} or code in {
+        if response.status in {401, 403} or code in {
             200740, 200750, 300311, 230002, 230011, 230013, 230017, 230018,
             230019, 230022, 230027, 230028, 230035, 230038, 230050, 230110,
         }:
             raise Unavailable("message, destination or permission unavailable")
+        if response.status == 404:
+            if method == "PATCH" and path.endswith("/settings"):
+                raise _SettingsNotFound("settings endpoint unavailable")
+            raise Unavailable("message or destination unavailable")
         if code != 0 or not 200 <= response.status < 300:
             raise Rejected(f"API rejected operation ({code})")
         data = response.data.get("data", {})
@@ -366,7 +374,7 @@ class FeishuTransport:
         try:
             seq = await self._card_write(route, ref, sequence, "/settings", "PATCH",
                                          {"settings": json.dumps({"config": {"streaming_mode": False}})})
-        except Unavailable:
+        except _SettingsNotFound:
             if card is None:
                 raise
             # Some Lark clusters return HTTP 404 on /settings; seal via full card PUT instead.
@@ -415,9 +423,12 @@ class FeishuTransport:
         # Empty cards are permitted only when their full schema is available.
         if card.get("schema") != "2.0" or len(answers) > 1 or any(not isinstance(e.get("content"), str) for e in answers):
             raise UnknownOutcome("card body projection unavailable; exact readback required")
-        sealed = self.store.operation("sealed:" + ref.card_id)
-        closed = (card.get("config", {}).get("streaming_mode") is False or
-                  bool(sealed and sealed.get("route") == asdict(route) and sealed.get("message_id") == ref.message_id))
+        streaming = card["config"].get("streaming_mode")
+        closed = streaming is False
+        if streaming is None:
+            sealed = self.store.operation("sealed:" + ref.card_id)
+            closed = bool(sealed and sealed.get("route") == asdict(route)
+                          and sealed.get("message_id") == ref.message_id)
         return Observation(route, body_text(card), closed, projection="feishu_card")
 
     async def send_text(self, route, text, request_key):

@@ -82,7 +82,7 @@ class FakeLark:
         if fault == "lost_ack":
             raise UnknownOutcome("synthetic metrics receipt lost")
 
-    async def close(self, route: Route, ref: Ref, sequence: int):
+    async def close(self, route: Route, ref: Ref, sequence: int, *, card: dict | None = None):
         fault = self._attempt("close")
         c = self._card(route, ref)
         if sequence <= c["sequence"]:

@@ -103,7 +103,7 @@ class LoopWaitQualityTests(unittest.TestCase):
 
 
 class SegmentedPreviewTests(unittest.IsolatedAsyncioTestCase):
-    async def test_first_segment_rejected_after_neutral_preview_handoff(self):
+    async def test_first_segment_rejected_preserves_original_preview(self):
         with tempfile.TemporaryDirectory() as folder:
             store = Store(Path(folder) / "test.db")
             self.addCleanup(store.close)
@@ -114,16 +114,14 @@ class SegmentedPreviewTests(unittest.IsolatedAsyncioTestCase):
             phase = engine.accept(Event(identity, "draft", 1, "snapshot", "开始整理资料。"))
             engine.accept(Event(identity, "facts", 2, "metrics", data={"iteration": 1}))
             await engine.sync(identity.key)
+            original = json.dumps(transport.cards[phase.card_id]["card"], ensure_ascii=False)
             engine.accept(Event(identity, "final", 3, "final", "完整内容" * 10000))
             transport.fail_next("send_text", "reject")
             await engine.sync(identity.key)
             card = transport.cards[phase.card_id]["card"]
             content = json.dumps(card, ensure_ascii=False)
-            self.assertIn("分段答复", content)
-            self.assertIn("still", content)
-            self.assertNotIn("moving", content)
-            self.assertNotIn("答复完成", content)
-            self.assertNotIn("✓", card["body"]["elements"][-1]["header"]["title"]["content"])
-            self.assertEqual((phase.mode, phase.preview_retired, phase.delivery), ("text", True, "attention"))
+            self.assertEqual(content, original)
+            self.assertIn("开始整理资料。", content)
+            self.assertEqual((phase.mode, phase.preview_retired, phase.delivery), ("text", False, "attention"))
             self.assertFalse(transport.messages)
-            self.assertEqual(transport.counts["update"], 1)
+            self.assertEqual(transport.counts["update"], 0)
