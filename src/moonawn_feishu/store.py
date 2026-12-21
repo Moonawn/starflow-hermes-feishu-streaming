@@ -8,6 +8,8 @@ import sqlite3
 import json
 import time
 import threading
+import tempfile
+from contextlib import suppress
 
 from .model import Phase, digest
 from dataclasses import asdict
@@ -64,6 +66,20 @@ class Store:
             with self._mutex:
                 row = self.db.execute("SELECT state FROM operations WHERE key=?", (key,)).fetchone()
             return json.loads(row[0]) if row else None
+
+    def capture_readback(self, result, expected, observed):
+        """Private, replace-only evidence. Never log payloads or I/O errors."""
+        with suppress(Exception):
+            if self.path.name == ":memory:" or not self.path.is_file():
+                return
+            target = self.path.with_name("last_readback_mismatch.json")
+            with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+                temp = Path(folder) / target.name
+                with temp.open("w", encoding="utf-8") as f:
+                    os.fchmod(f.fileno(), 0o600)
+                    json.dump(dict(ts=time.time(), verdict=result.verdict.value, branch=result.branch,
+                                   summary=result.summary, expected=expected, observed=observed), f, ensure_ascii=False)
+                os.replace(temp, target)
 
     def save_operation(self, key: str, state: dict):
         with measure(self.observe, 'store_write'), self._mutex, self.db:

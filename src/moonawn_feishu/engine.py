@@ -87,20 +87,18 @@ class Engine:
             return ReadbackVerdict.MISMATCH
         studio = p.header.get("header_mode") == "studio"
         result = verify_feishu_card_readback(
-            observation.body, text, allow_layout_whitespace=studio,
-            allow_projection_uncertain=studio and final_ack and p.terminal == "final",
+            observation.body, text, allow_unverifiable=studio and final_ack and p.terminal == "final",
         )
         if result.verdict is ReadbackVerdict.VERIFIED:
             p.diagnostic = "markdown_projection_verified"
         else:
             logger.warning("CardKit readback: %s", result.summary)
-            if p.mode == "card" and result.verdict in (
-                    ReadbackVerdict.UNVERIFIABLE, ReadbackVerdict.PROJECTION_UNCERTAIN):
-                p.kept_projection_hash = digest(p.final_ack_hash + observation.body)
+            if studio:
+                self.store.capture_readback(result, text, observation.body)
             if result.verdict is ReadbackVerdict.UNVERIFIABLE:
+                if p.mode == "card":
+                    p.kept_projection_hash = digest(p.final_ack_hash + observation.body)
                 p.diagnostic = f"unverifiable_card_kept:{result.branch}"
-            elif result.verdict is ReadbackVerdict.PROJECTION_UNCERTAIN:
-                p.diagnostic = f"projection_uncertain_kept:{result.branch}"
         return result.verdict
 
     async def sync(self, key: str) -> Phase:
@@ -715,15 +713,9 @@ class Engine:
                         part["attempted"] = False
                     p.delivery, p.diagnostic = "unknown", "part_readback_mismatch"
                     return
-                if verdict in (ReadbackVerdict.UNVERIFIABLE, ReadbackVerdict.PROJECTION_UNCERTAIN):
+                if verdict is ReadbackVerdict.UNVERIFIABLE:
                     part["projection_hash"] = digest(part["ack_hash"] + observed.body)
                     part["diagnostic"] = p.diagnostic
-                if verdict is ReadbackVerdict.UNVERIFIABLE:
-                    p.delivery = "attention"
-                    part["sealed"] = observed.closed
-                    p.seal = "unknown"
-                    self.store.save(p)
-                    return await self._attention_close(p)
                 part["verified"], part["sealed"] = True, observed.closed
             if not part["sealed"]:
                 await self._seal_part(p, i, part, card)

@@ -690,6 +690,7 @@ def adapter_class(native):
         _moonawn_controls = None
         _moonawn_diagnostics = None
         _moonawn_reactions = None
+        _moonawn_results = None
 
         def _moonawn_trace(self, event, *, raw=False):
             if raw:
@@ -746,11 +747,32 @@ def adapter_class(native):
                     await parent(event)
             self._moonawn_reactions.start(event.message_id, start)
 
+        def _track_card_result(self, dispatch):
+            # Only retain an identity. Resolve delivery again at completion
+            # because the recovery worker may have settled it since send().
+            if self._moonawn_results is None:
+                self._moonawn_results = {}
+            results = self._moonawn_results
+            key = (dispatch.scope.route.chat, dispatch.scope.inbound_message_id)
+            results.pop(key, None)
+            if dispatch.session and not getattr(dispatch.consumer, "host_failed", False):
+                if len(results) >= 256:
+                    results.pop(next(iter(results)))
+                results[key] = dispatch.session.identity.key
+
         async def on_processing_complete(self, event, outcome):
             if self._moonawn is None:
                 return await super().on_processing_complete(event, outcome)
             if self._moonawn_reactions is None:
                 self._moonawn_reactions = ProcessingReactions()
+            key = (str(getattr(getattr(event, "source", None), "chat_id", "")), str(event.message_id))
+            owner = (self._moonawn_results or {}).pop(key, None)
+            if owner and getattr(outcome, "name", None) == "FAILURE":
+                phase = self._moonawn.engine.phases.get(owner)
+                if (phase and phase.card_id and phase.message_id and phase.terminal == "final"
+                        and (phase.delivery == "confirmed" or
+                             (phase.delivery == "attention" and phase.diagnostic.startswith("unverifiable_card_kept:")))):
+                    outcome = type(outcome).SUCCESS
             parent = super().on_processing_complete
             trace = self._moonawn_trace(event)
             async def complete():
@@ -1042,6 +1064,7 @@ def adapter_class(native):
                     and (metadata or {}).get("notify") and _owns_delivery(dispatch.session)
                     and (self._moonawn is None or dispatch.session.phase.delivery == "attention")):
                 from gateway.platforms.base import SendResult
+                self._track_card_result(dispatch)
                 return SendResult(success=False, error="Existing delivery retained for review",
                                   raw_response={"moonawn_delivery_owner": dispatch.session.identity.key})
             if (self._moonawn is None or dispatch is None or dispatch.adapter is not self or dispatch.native_only
@@ -1080,6 +1103,7 @@ def adapter_class(native):
                     and reply.runtime.engine.store.closed):
                 safe_reply_to = None if (not (metadata or {}).get("thread_id") and _is_synthetic_reply_id(reply_to)) else reply_to
                 return await super().send(chat_id, content, reply_to=safe_reply_to, metadata=metadata)
+            self._track_card_result(dispatch)
             return SendResult(success=confirmed, message_id=reply.phase.message_id or None,
                               error=(None if confirmed else "Existing delivery retained for review"
                                      if reply.phase.delivery == "attention" else "Delivery reconciliation pending"),
