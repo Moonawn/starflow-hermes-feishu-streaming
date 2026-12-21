@@ -1167,7 +1167,7 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
         doc["body"]["vertical_spacing"] = "4px" if short_reply else "6px"
         if phase.typing:
             doc["config"]["streaming_config"] = {"print_frequency_ms": {"default": 40},
-                                                  "print_step": {"default": 2}, "print_strategy": "delay"}
+                                                  "print_step": {"default": 2}, "print_strategy": "fast"}
     if not short_reply and not starflow:
         doc["config"]["style"] = {"color": {
             "cus-0": {"light_mode": "rgba(29,59,53,1)", "dark_mode": "rgba(34,64,58,1)"},

@@ -386,7 +386,7 @@ class StarflowDeliveryTests(unittest.IsolatedAsyncioTestCase):
                     await engine.sync(identity.key)
                 self.assertEqual(fake.counts['update_body'], 2)
                 config = fake.cards[p.card_id]['card']['config']
-                self.assertEqual(config['streaming_config']['print_strategy'], 'delay')
+                self.assertEqual(config['streaming_config']['print_strategy'], 'fast')
                 engine.accept(Event(identity, 'final', 4, 'final', '短终稿'))
                 await engine.sync(identity.key)
                 self.assertTrue(engine.confirmed(identity, '短终稿'))

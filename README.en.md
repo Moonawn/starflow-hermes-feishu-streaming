@@ -136,7 +136,7 @@ Outputs `dist/moonawn-feishu-<version>.zip`. Follow [installation & rollback](do
 
 ## Architecture & Diagnostics
 
-- **Streaming cadence**: Determined by two layers — real model token generation coalesced at a `0.25s` minimum push interval (`Coalescer`), paired with Feishu CardKit 2.0's client typewriter config (`40ms / 2 chars / delay` in Starflow mode; `50ms / 2 chars / fast` in standard mode).
+- **Streaming cadence**: Determined by two layers — real model token generation coalesced at a `0.25s` minimum push interval (`Coalescer`), paired with Feishu CardKit 2.0's adaptive client typewriter config (`40ms / 2 chars / fast` in Starflow mode so slow models stay smooth while fast models catch up automatically; `50ms / 2 chars / fast` in standard mode).
 - **Read-only health check**: Run `python3 scripts/doctor.py` to verify host disk headroom, direct Feishu proxy bypass, all 20 adapter contract signatures, streaming config, and event-loop lag across profiles.
 - **Zero-content logs**: Operational logs never emit user prose, URLs, or secrets; only the latest local readback mismatch diff is written atomically (`0600`) beside `delivery.db` for diagnostics.
 
