@@ -2,5 +2,5 @@ name: moonawn-feishu
 label: Starflow 心流 · Hermes 飞书流式交互
 kind: platform
 version: 0.3.0rc10.dev32
-description: 基于 Python 的 Hermes 飞书流式交互插件，支持流式卡片、多会话与并行任务、Agentloop 展示及 Token／耗时统计。
+description: 面向 Hermes Agent v1.0+ 的 Python 原生飞书 CardKit 2.0 流式插件，支持心流 Studio 卡片、多子体角色区分、群聊原生 @ 归属、长文多卡接续与 Agentloop 指标。
 author: Moonawn

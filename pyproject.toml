@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "moonawn-hermes-feishu-streaming"
 version = "0.3.0rc10.dev32"
-description = "Starflow, a Python-native Feishu streaming plugin for Hermes with parallel sessions, Agentloop and usage metrics"
+description = "Starflow (心流): Native Feishu/Lark CardKit 2.0 streaming plugin for Hermes Agent v1.0+ with Studio cards, Agentloop telemetry, multi-agent roles, group @ attribution, and split-card continuation"
 requires-python = ">=3.11"
 dependencies = []
 readme = "README.md"
