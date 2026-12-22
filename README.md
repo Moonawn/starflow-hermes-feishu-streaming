@@ -18,7 +18,7 @@
 
 **Starflow（星流）** 是面向 **Hermes Agent `v1.0+`** 打造的 Python 原生飞书 / Lark 流式交互插件。基于飞书 **CardKit 2.0** 与进程内平台插件机制，它将长任务的思考过程、工具调用、多子体协作与万字级 Markdown 回复，收束进克制、稳定、可展开的实时流式卡片体验中。
 
-> **当前基线**：面向 **Hermes Agent `v1.0+`**（已在 `v1.0.7` Multiplex 多实例网关实网稳定运行，支持万字级群聊长回复无损多卡接续与 `40ms` 自适应追赶打字机；不再维护早期 `0.22.x` 兼容分支）。完整部署与边界见 [安装指南](docs/installation.md) 与 [交互设计说明](docs/interaction-design.md)。
+> **当前基线**：面向 **Hermes Agent `v1.0+`**（已在 `v1.0.7` Multiplex 多实例网关实网稳定运行，支持万字级群聊长回复无损多卡接续与 `40ms` 自适应追赶打字机）。完整部署与边界见 [安装指南](docs/installation.md) 与 [交互设计说明](docs/interaction-design.md)。
 
 ![Starflow 星流 · 飞书流式交互](assets/cover.png)
 

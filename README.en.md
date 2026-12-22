@@ -18,7 +18,7 @@
 
 **Starflow (星流)** is a Python-native Feishu / Lark streaming plugin built for **Hermes Agent `v1.0+`**. Powered by Feishu **CardKit 2.0** and Hermes's in-process platform plugin architecture, it turns long-running reasoning, multi-round tool calls, multi-agent delegation, and 10,000+ character Markdown responses into calm, reliable, collapsible streaming cards.
 
-> **Compatibility baseline**: Built for **Hermes Agent `v1.0+`** (live-verified on `v1.0.7` Multiplex multi-profile gateways with lossless split-card continuation and `40ms` adaptive fast typewriter rendering; legacy `0.22.x` hosts are no longer targeted). Detailed guides live in [Installation](docs/installation.md) and [Interaction Design](docs/interaction-design.md).
+> **Compatibility baseline**: Built for **Hermes Agent `v1.0+`** (live-verified on `v1.0.7` Multiplex multi-profile gateways with lossless split-card continuation and `40ms` adaptive fast typewriter rendering). Detailed guides live in [Installation](docs/installation.md) and [Interaction Design](docs/interaction-design.md).
 
 ![Starflow · Feishu CardKit 2.0 Streaming Plugin](assets/cover.png)
 
