@@ -20,10 +20,14 @@ ROOT_FILES = {'.gitignore', '.gitattributes', 'README.md', 'README.en.md', 'LICE
               'plugin.yaml', '__init__.py'}
 # Reviewed artwork, synthetic UI and cropped live test captures; changes require review.
 ASSET_SHA256 = {'assets/agentloop.png': '1acc745d49d01473fae77133958940d8d6542b995900744a5d1071d7eab3f5d1',
- 'assets/cover.png': '1f12b3dbf21f094add6df665e75f88a51cf71efa94d27e34177f0e38e0769d9a',
+ 'assets/cover.png': '9872e9697c914b103df9ee8745a5d6755a9383df1be6b283f62b518632fbf6b3',
  'assets/sessions.png': '8ba1c8d46b84ae42873dd7d1c4ba887d5555031d6f21faf43b5bc22aa457667d',
  'assets/streaming.png': 'faf8fc8ba97d79e96677f8bdbcf931260ddbc9f6c68e4e5280bec62ea40a5021'}
-ASSET_SHA256.update({'assets/feishu-web.png': 'c5c3164004721b40344a4e91c492df6ea7ecbfed81a687837d8e2f15f6fcf78e', 'assets/feishu-web-demo.gif': '5d62a4ab210a0abdf886ddb42c26a1dfd2a2563c37e276b21cc3cf57502e2da1'})
+ASSET_SHA256.update({
+    'assets/feishu-web.png': '8340d6cb2b94c0514f14bad4ae4d2298cf7dc4b7d4291198943fe16885b6714e',
+    'assets/feishu-web-demo.gif': 'f7145e00385939d9f7af83896be0ca8af260bccf17c333479948edfee13d5341',
+    'assets/starflow-studio-demo.gif': '746c9921118cb48aa81b6a52ffbf382aa4cc668b81183e914e15dd2de4942693',
+})
 ASSET_SHA256.update({
     'src/moonawn_feishu/art/horizon.gif': '5cf9a88739c01fcff8973af6caae44737ef1ec1404a5156f4199cc9b0f43c7b7',
     'src/moonawn_feishu/art/horizon.png': 'eadf3755f0fbd7bb4442ae341db95d098241c5ba2d5c9940c075e361c3cd0a3a',

@@ -2,7 +2,7 @@
 
 # Starflow · 星流
 
-### Native Feishu / Lark CardKit 2.0 Streaming Layer for Hermes Agent v1.0+
+### Native Feishu / Lark CardKit 2.0 Streaming Plugin for Hermes Agent v1.0+
 
 **Follow the progress. Keep the answer clear.**
 
@@ -10,45 +10,46 @@
 
 [![Hermes Agent](https://img.shields.io/badge/Hermes%20Agent-v1.0%2B-6E56CF.svg)](https://github.com/Moonawn/starflow-hermes-feishu-streaming) [![Feishu CardKit](https://img.shields.io/badge/Feishu-CardKit%202.0-00B96B.svg)](https://open.feishu.cn/document/cardkit-v1/streaming-updates-openapi-overview) [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/) [![CI](https://github.com/Moonawn/starflow-hermes-feishu-streaming/actions/workflows/ci.yml/badge.svg)](https://github.com/Moonawn/starflow-hermes-feishu-streaming/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[Live Showcase](#live-showcase) · [Highlights](#highlights) · [Themes & Config](#themes--configuration) · [Quick Start](#quick-start) · [Architecture & Diagnostics](#architecture--diagnostics) · [Roadmap](#roadmap)
+[Live Preview](#live-preview) · [Highlights](#highlights) · [Themes & Config](#themes--configuration) · [Quick Start](#quick-start) · [Architecture & Diagnostics](#architecture--diagnostics)
 
 </div>
 
 ---
 
-**Starflow (星流)** is a Python-native Feishu / Lark streaming interaction layer built for **Hermes Agent `v1.0+`**. Powered by Feishu **CardKit 2.0** and Hermes's in-process platform plugin architecture, it turns long-running reasoning, multi-round tool calls, multi-agent delegation, and 10,000+ character Markdown responses into calm, reliable, collapsible streaming cards.
+**Starflow (星流)** is a Python-native Feishu / Lark streaming plugin built for **Hermes Agent `v1.0+`**. Powered by Feishu **CardKit 2.0** and Hermes's in-process platform plugin architecture, it turns long-running reasoning, multi-round tool calls, multi-agent delegation, and 10,000+ character Markdown responses into calm, reliable, collapsible streaming cards.
 
 > **Compatibility baseline**: Built for **Hermes Agent `v1.0+`** (live-verified on `v1.0.7` Multiplex multi-profile gateways with lossless split-card continuation and `40ms` adaptive fast typewriter rendering; legacy `0.22.x` hosts are no longer targeted). Detailed guides live in [Installation](docs/installation.md) and [Interaction Design](docs/interaction-design.md).
 
-![Starflow · Hermes Feishu streaming answers and independent conversations](assets/cover.png)
+![Starflow · Feishu CardKit 2.0 Streaming Plugin](assets/cover.png)
 
 ---
 
-## Live Showcase
+## Live Preview
 
-### 1. Real Feishu Web Capture: Collapsible Agentloop Telemetry
+### 1. End-to-End Streaming Lifecycle: Wait → Tools → 40ms Adaptive Stream → Settled & Agentloop
 
-Answers stay front and center while execution rounds, sanitized tool summaries, cache hits, and token breakdowns remain neatly collapsed until needed:
+Studio headers dynamically shift across active execution stages and settle onto a still frame with `✓ Done` upon completion; answers stay clean up front while per-round tools, cache hit ratio, and token breakdowns remain collapsed until needed:
 
 <div align="center">
 
-![Agentloop disclosure in the actual Feishu Web client](assets/feishu-web-demo.gif)
+![Starflow end-to-end streaming lifecycle preview](assets/feishu-web-demo.gif)
 
-<sub>Recorded directly in the Feishu Web client · <a href="assets/feishu-web.png">View static image</a></sub>
+<sub>Rendered from built-in Studio artwork & CardKit 2.0 layout · <a href="assets/feishu-web.png">View full expanded still</a></sub>
 
 </div>
 
-### 2. Starflow Studio Motion: State-Aware Animated Headers
+### 2. Dark & Light Studio Themes, Multi-Agent Roles & Split-Card Continuation
 
-Each Studio theme dynamically transitions across **Waiting → Tool Running → Writing** and settles cleanly onto a static frame on completion or human confirmation (`Confirm` / `Choose`):
+Built-in **Veil (洄光)** and **Dust (浮念)** themes adapt seamlessly to Feishu dark and light surfaces, paired with Multiplex subagent badges, native group `<at id=open_id>` recipient attribution, and zero-repetition `Part 1/N → Part N/N` continuation:
 
-| Theme | Waiting | Tool Running | Writing | Settled |
-| :--- | :---: | :---: | :---: | :---: |
-| **Veil (洄光)**<br>Deep luminous ribbon | ![Veil Wait](src/moonawn_feishu/art/veil-wait.gif) | ![Veil Tool](src/moonawn_feishu/art/veil-tool.gif) | ![Veil Write](src/moonawn_feishu/art/veil-write.gif) | ![Veil Settled](src/moonawn_feishu/art/veil-still.png) |
-| **Dust (浮念)**<br>Transparent particles (light/dark native) | ![Dust Wait](src/moonawn_feishu/art/dust-wait.gif) | ![Dust Tool](src/moonawn_feishu/art/dust-tool.gif) | ![Dust Write](src/moonawn_feishu/art/dust-write.gif) | ![Dust Settled](src/moonawn_feishu/art/dust-still.png) |
+<div align="center">
+
+![Starflow Veil dark split-card and Dust light subagent showcase](assets/starflow-studio-demo.gif)
+
+</div>
 
 <details>
-<summary><strong>More screenshots: Streamed reply, expanded Agentloop, and parallel sessions</strong></summary>
+<summary><strong>More screenshots: Light-mode offline render, expanded Agentloop, and parallel sessions</strong></summary>
 
 #### Streamed Answer & Compact Metrics Footer
 
@@ -75,7 +76,7 @@ Backed by native Hermes `v1.0+` context and permissions; active sessions stay pr
 | Area | What Starflow delivers |
 | :--- | :--- |
 | **Adaptive High-Speed Streaming** | Real model deltas coalesced at `0.25s` paired with Feishu CardKit 2.0's adaptive `40ms / 2 chars / fast` typewriter — smooth on deliberate models, automatic catch-up on fast models, with optional early thinking-card reveal (`thinking_card_delay_s`) and HTTP Keep-Alive pooling |
-| **Studio Themes** | Built-in **Veil (洄光)**, **Dust (浮念)**, and **River (月下行舟)** themes built purely from native CardKit elements — zero text baked into images |
+| **Studio Themes** | Built-in **Veil (洄光)**, **Dust (浮念)**, and **River (月下行舟)** themes composed from native CardKit elements — animated during active loops and calmly settled on completion or confirmation (`Confirm` / `Choose`) |
 | **Multi-Agent Roles & Group `@` Attribution** | Per-profile `role_badge`, `role_color`, and `Delegating → <target>` indicators for Multiplex gateways; native CardKit `<at id=open_id></at>` recipient tagging in group chats with zero hardcoded alias tables |
 | **Zero-Repetition Split-Card Continuation** | Long responses exceeding the `28.5 KB` single-card budget split cleanly along paragraph, table, and code-fence boundaries into `Part 1/N → Part N/N` continuation cards without full-reply repetition |
 | **Non-Destructive Delivery & 500 Self-Healing** | Durable SQLite state machine with real final-write receipts (`final_ack_hash`) and positive-damage detection — ACKed Studio cards stay intact and seal cleanly instead of degrading on benign Feishu Markdown re-serialization; automatically recovers from transient `500/2200` and `429 Retry-After`, and compacts settled bodies after 7 days |
@@ -167,17 +168,6 @@ Outputs `dist/moonawn-feishu-<version>.zip`. Follow [installation & rollback](do
 - [Offline Interactive Study (preview/starflow.html)](preview/starflow.html): open locally in a browser for visual design inspection.
 
 </details>
-
----
-
-## Roadmap
-
-Roughly 75% of Starflow (`engine.py`, `render.py`, `headers.py`, `store.py`, `transport.py`, `telemetry.py`) is already a host-agnostic **Feishu CardKit 2.0 streaming engine**. Next, Starflow is evolving into a **unified high-craft Feishu streaming layer for mainstream AI Agents**:
-
-- [x] **Hermes Agent `v1.0+` Flagship Plugin**: Multiplex multi-profile support, subagent badges, native group `@` attribution, split-card continuation, adaptive fast streaming, and 7-day auto-compaction
-- [ ] **Starflow Core Protocol**: Extract the streaming core into a clean 6-event contract (`turn.start`, `text.delta`, `tool.start|end`, `turn.waiting`, `metrics.update`, `turn.final|error`)
-- [ ] **Thin Multi-Agent Adapters**: Lightweight bridges for **Claude Code, Codex CLI, ACP, OpenClaw**, and a standalone **Python SDK** bringing identical Studio streaming cards to any agent
-- [ ] **Richer Interactive Cards**: Enhanced approval/selection cards, multi-agent delegation timelines, and pluggable card components
 
 ---
 

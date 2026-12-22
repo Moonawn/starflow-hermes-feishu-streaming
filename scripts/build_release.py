@@ -44,7 +44,7 @@ def build(output_dir=None):
                  'quality-review.md', 'regression-suite.md'):
         files['docs/' + name] = ROOT / 'docs' / name
     for name in ('cover.png', 'streaming.png', 'agentloop.png', 'sessions.png',
-                 'feishu-web.png', 'feishu-web-demo.gif', 'README.md'):
+                 'feishu-web.png', 'feishu-web-demo.gif', 'starflow-studio-demo.gif', 'README.md'):
         files['assets/' + name] = ROOT / 'assets' / name
     hashes = {name: hashlib.sha256(source.read_bytes()).hexdigest() for name, source in files.items()}
     buffer = io.BytesIO()
