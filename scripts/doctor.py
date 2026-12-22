@@ -96,11 +96,19 @@ def _check_profile(label: str, home: Path) -> list[tuple[str, str, str]]:
             health = json.loads(health_path.read_text(encoding="utf-8"))
             ok = bool(health.get("adapter_active") and health.get("factory_matches") and health.get("streaming_global"))
             status = "OK" if ok else "FAIL"
-            results.append((status, f"{label}:health", f"v={health.get('plugin_version')} active={health.get('adapter_active')} lag_max={health.get('max_loop_lag_ms')}ms pending={health.get('pending_delivery')}"))
+            extra = ""
+            if "pending_seal" in health or "kept_unverified" in health:
+                extra = f" seal_pending={health.get('pending_seal', 0)} kept={health.get('kept_unverified', 0)}"
+            results.append((status, f"{label}:health", f"v={health.get('plugin_version')} active={health.get('adapter_active')} lag_max={health.get('max_loop_lag_ms')}ms pending={health.get('pending_delivery')}{extra}"))
         except Exception as exc:
             results.append(("WARN", f"{label}:health", f"could not parse health.json: {exc}"))
     else:
         results.append(("WARN", f"{label}:health", "health.json not found"))
+
+    delivery_db = home / "moonawn-feishu" / "delivery.db"
+    if delivery_db.is_file():
+        dmb = delivery_db.stat().st_size / (1024 * 1024)
+        results.append(("OK" if dmb < 128 else "WARN", f"{label}:delivery_db", f"{dmb:.1f} MiB"))
 
     state_db = home / "state.db"
     if state_db.is_file():

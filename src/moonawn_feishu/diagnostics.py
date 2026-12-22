@@ -158,9 +158,16 @@ def runtime_facts(adapter):
     streaming = getattr(getattr(runner, 'config', None), 'streaming', None)
     enabled = getattr(streaming, 'enabled', None)
     runtime = adapter._moonawn
+    phases = list(runtime.engine.phases.values())
+    def _is_settled_kept(p):
+        return (bool(p.terminal) and p.delivery == 'attention' and p.seal == 'closed'
+                and p.diagnostic.startswith('unverifiable_card_kept:'))
     return {'adapter_active': type(adapter).__name__ == 'MoonawnFeishuAdapter',
             'factory_matches': factory is type(adapter),
             'streaming_global': enabled if isinstance(enabled, bool) else None,
-            'active_phases': sum(not p.terminal for p in runtime.engine.phases.values()),
+            'active_phases': sum(not p.terminal for p in phases),
             'pending_delivery': sum(bool(p.terminal) and p.delivery not in {'confirmed', 'withdrawn'}
-                                    for p in runtime.engine.phases.values())}
+                                    and not _is_settled_kept(p) for p in phases),
+            'pending_seal': sum(bool(p.terminal) and p.delivery == 'confirmed' and p.seal != 'closed'
+                                for p in phases),
+            'kept_unverified': sum(_is_settled_kept(p) and not p.archived for p in phases)}

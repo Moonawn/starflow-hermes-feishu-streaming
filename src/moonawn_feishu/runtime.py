@@ -203,6 +203,7 @@ class Runtime:
         self._stop = asyncio.Event()
         self._attempts, self._next_attempt = {}, {}
         self.recovered = 0
+        self._last_compact = self.engine.clock()
         self._begin_lock = threading.RLock()
 
     def begin(self, scope: Scope, *, continuation=False):
@@ -314,6 +315,13 @@ class Runtime:
     async def _recover_loop(self):
         while not self._stop.is_set():
             await self.recover_once()
+            now = self.engine.clock()
+            if now - self._last_compact >= 86400:
+                self._last_compact = now
+                try:
+                    self.compact()
+                except Exception as exc:
+                    logger.warning("Periodic store compaction failed type=%s", type(exc).__name__)
             try:
                 await asyncio.wait_for(self._stop.wait(), self.recovery_interval)
             except asyncio.TimeoutError:

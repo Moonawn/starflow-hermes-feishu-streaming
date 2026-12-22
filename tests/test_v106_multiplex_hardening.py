@@ -1817,6 +1817,81 @@ class StreamResilienceRegressionTests(unittest.TestCase):
         self.assertFalse(_group_internal_ops_notice(dm_src, update_notice))
         self.assertFalse(_group_internal_ops_notice(group_src, normal_notice))
 
+    def test_store_compact_archives_settled_unverifiable_kept_only_and_runtime_facts_split_pending(self):
+        from moonawn_feishu.diagnostics import runtime_facts
+        from moonawn_feishu.model import digest
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "delivery.db")
+            self.addCleanup(store.close)
+            route = Route("t", "b", "p", "c")
+
+            def _make(turn, *, delivery, seal, diag, updated_at, body="长文正文" * 200):
+                p = Phase(Identity(route, turn))
+                p.terminal = "final"
+                p.delivery = delivery
+                p.seal = seal
+                p.diagnostic = diag
+                p.body = body
+                p.content_hash = digest(body)
+                p.card_id = f"card_{turn}"
+                p.message_id = f"msg_{turn}"
+                p.header = {"recipient_open_id": "ou_testuser1", "header_mode": "studio"}
+                p.updated_at = updated_at
+                store.save(p)
+                store.save_operation(f"{p.identity.key}:card:entity", {"state": "done", "request_hash": f"h_{turn}", "data": {"card_id": p.card_id}})
+                return p
+
+            old_ts, fresh_ts, cutoff = 100.0, 2000.0, 1000.0
+            # Eligible: old settled unverifiable_card_kept (closed)
+            p_old_kept = _make("old_kept", delivery="attention", seal="closed", diag="unverifiable_card_kept:unknown_projection", updated_at=old_ts)
+            # Not eligible: fresh settled unverifiable_card_kept
+            p_fresh_kept = _make("fresh_kept", delivery="attention", seal="closed", diag="unverifiable_card_kept:unknown_projection", updated_at=fresh_ts)
+            # Adversarial: old unverifiable_card_kept STILL OPEN (unsealed) -> MUST NOT archive
+            p_open_kept = _make("open_kept", delivery="attention", seal="open", diag="unverifiable_card_kept:unknown_projection", updated_at=old_ts)
+            # Adversarial: old genuine failure attention (operation_rejected, closed) -> MUST NOT archive
+            p_rejected = _make("rejected", delivery="attention", seal="closed", diag="operation_rejected", updated_at=old_ts)
+            # Confirmed but unsealed -> pending_seal, MUST NOT archive
+            p_seal_pending = _make("seal_pend", delivery="confirmed", seal="open", diag="", updated_at=old_ts)
+
+            # Check runtime_facts BEFORE compact
+            class _FakeAdapter:
+                pass
+            _FakeAdapter.__name__ = "MoonawnFeishuAdapter"
+            adapter = _FakeAdapter()
+            adapter._moonawn = types.SimpleNamespace(
+                engine=types.SimpleNamespace(phases={p.identity.key: p for p in store.all()})
+            )
+            fake_reg = types.SimpleNamespace(platform_registry=types.SimpleNamespace(get=lambda _: types.SimpleNamespace(adapter_factory=_FakeAdapter)))
+            with unittest.mock.patch.dict(sys.modules, {"gateway": types.SimpleNamespace(platform_registry=fake_reg), "gateway.platform_registry": fake_reg}):
+                facts_before = runtime_facts(adapter)
+            self.assertEqual(facts_before["kept_unverified"], 2)   # old_kept + fresh_kept
+            self.assertEqual(facts_before["pending_delivery"], 2)  # open_kept + rejected
+            self.assertEqual(facts_before["pending_seal"], 1)      # seal_pend
+
+            # Compact before cutoff: ONLY p_old_kept must be archived
+            compacted = store.compact(before=cutoff)
+            self.assertEqual(compacted, 1)
+            by_turn = {p.identity.turn: p for p in store.all()}
+            self.assertTrue(by_turn["old_kept"].archived)
+            self.assertEqual(by_turn["old_kept"].body, "")
+            self.assertEqual(by_turn["old_kept"].content_hash, p_old_kept.content_hash)
+            self.assertNotIn("recipient_open_id", by_turn["old_kept"].header)
+            self.assertEqual(store.operation(f"{p_old_kept.identity.key}:card:entity"), {"state": "archived", "request_hash": "h_old_kept"})
+
+            # Adversarial invariants: none of the protected phases were compacted
+            for turn in ("fresh_kept", "open_kept", "rejected", "seal_pend"):
+                self.assertFalse(by_turn[turn].archived, f"{turn} must not be archived")
+                self.assertTrue(by_turn[turn].body, f"{turn} body must remain intact")
+
+            # After compact, archived old_kept no longer inflates kept_unverified
+            adapter._moonawn.engine.phases = {p.identity.key: p for p in store.all()}
+            with unittest.mock.patch.dict(sys.modules, {"gateway": types.SimpleNamespace(platform_registry=fake_reg), "gateway.platform_registry": fake_reg}):
+                facts_after = runtime_facts(adapter)
+            self.assertEqual(facts_after["kept_unverified"], 1)    # only fresh_kept
+            self.assertEqual(facts_after["pending_delivery"], 2)   # open_kept + rejected
+            self.assertEqual(facts_after["pending_seal"], 1)       # seal_pend
+
 
 if __name__ == "__main__":
     unittest.main()

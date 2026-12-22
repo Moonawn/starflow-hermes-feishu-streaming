@@ -94,14 +94,18 @@ class Store:
                 self.db.executemany("INSERT INTO operations VALUES (?,?) ON CONFLICT(key) DO UPDATE SET state=excluded.state", rows)
 
     def compact(self, *, before: float) -> int:
-        """Drop old confirmed content, retaining identity/hash receipts for deduplication.
+        """Drop old settled content, retaining identity/hash receipts for deduplication.
 
-        Never erase unresolved deliveries. This is deliberately not a DB-file copy.
+        Includes both confirmed+closed phases and sealed unverifiable_card_kept phases.
+        Never erase unresolved deliveries or other attention errors.
         """
         count = 0
         phase_keys, card_prefixes = set(), set()
         for phase in self.all():
-            if (phase.terminal and phase.delivery == "confirmed" and phase.seal == "closed"
+            settled_kept = (phase.delivery == "attention" and phase.seal == "closed"
+                            and phase.diagnostic.startswith("unverifiable_card_kept:"))
+            if (phase.terminal and phase.seal == "closed"
+                    and (phase.delivery == "confirmed" or settled_kept)
                     and phase.updated_at < before and not phase.archived):
                 route_key = digest(json.dumps(asdict(phase.identity.route), sort_keys=True))
                 for card_id in [phase.card_id, *(part.get("card_id") for part in phase.parts)]:
@@ -124,7 +128,7 @@ class Store:
             if (op.get("state") == "done" and (key.split(":", 1)[0] in phase_keys
                     or ":".join(key.split(":")[:2]) in card_prefixes
                     or key.startswith(("panel-send:", "topic:")) and op.get("created_at", float("inf")) < before)):
-                self.save_operation(key, {"state": "archived", "request_hash": op["request_hash"]})
+                self.save_operation(key, {"state": "archived", "request_hash": op.get("request_hash", "")})
         return count
 
     def backup(self, destination: Path):
