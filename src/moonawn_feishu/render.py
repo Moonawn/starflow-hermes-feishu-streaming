@@ -486,8 +486,17 @@ def _en_tool_rows(tools, terminal, *, show_round=False, summary_in_header=False)
     rows, groups = [], []
     for tool in tools:
         state = tool["state"]
-        key = (tool.get("iteration", 0) if show_round else 0, safe_tool_label(tool["label"]),
-               tool.get("preview", ""), tool.get("outcome", ""), state)
+        label = safe_tool_label(tool["label"])
+        action = tool.get("action", "")
+        if action.strip().casefold() in {"running", "执行中", "正在执行", "执行", "运行", tool["label"].strip().casefold()}:
+            action = ""
+        outcome = tool.get("outcome", "")
+        if state == "done" and outcome.strip().casefold() in {
+            "完成", "已完成", "读取完成", "核对完成", "成功", "done", "completed", "success", "ok"
+        }:
+            outcome = ""
+        preview = tool.get("preview") or action
+        key = (tool.get("iteration", 0) if show_round else 0, label, preview, outcome, state)
         if state == "done" and groups and groups[-1][0] == key:
             groups[-1][1].append(tool)
         else:
@@ -498,8 +507,10 @@ def _en_tool_rows(tools, terminal, *, show_round=False, summary_in_header=False)
         timing = ""
         if len(calls) == 1 and times:
             timing = " · " + short_elapsed(times[0])
-        elif times:
+        elif times and len(times) == len(calls):
             timing = " · " + short_elapsed(sum(times))
+        elif times:
+            timing = f" · {short_elapsed(sum(times))} ({len(times)}/{len(calls)} timed)"
         count = f" ×{len(calls)}" if len(calls) > 1 else ""
         parts = []
         if preview:
@@ -533,8 +544,8 @@ def _en_kpi_grid(phase, metrics):
             "elements": [md(
                 f"<font color='grey'>CONTEXT</font>\n"
                 f"**{ratio:.0%}**{literal(effort)}\n"
-                f"<font color='grey'>{_short_tok(used)} / {_short_tok(limit)}</font>\n"
-                f"`{_meter(ratio)}`"
+                f"<font color='grey'>{_short_tok(used)}/{_short_tok(limit)}</font>\n"
+                f"`{_meter(ratio, width=6)}`"
             )],
         })
 
@@ -552,7 +563,7 @@ def _en_kpi_grid(phase, metrics):
                 f"<font color='grey'>CACHE</font>\n"
                 f"<font color='green'>**{ratio:.1%}**</font>\n"
                 f"<font color='grey'>{' · '.join(sub_parts)}</font>\n"
-                f"`{_meter(ratio)}`"
+                f"`{_meter(ratio, width=6)}`"
             )],
         })
 
@@ -576,7 +587,7 @@ def _en_kpi_grid(phase, metrics):
 
     if len(cols) >= 2:
         return {"tag": "column_set", "element_id": "usage_summary", "flex_mode": "none",
-                "horizontal_spacing": "12px", "columns": cols}
+                "horizontal_spacing": "10px", "columns": cols}
     return None
 
 
@@ -590,6 +601,8 @@ def _en_activity_rows(phase, metrics):
     tag = metrics.get("session_tag")
     if isinstance(tag, str) and re.fullmatch(r"[A-F0-9]{6}", tag):
         meta.append("#" + tag)
+    if "first_body_s" in metrics:
+        meta.append("TTFT " + short_elapsed(metrics["first_body_s"]))
     if metrics.get("api_calls") is not None:
         meta.append(f"{metrics['api_calls']} API")
     if metrics.get("tools_started"):
@@ -652,7 +665,7 @@ def _en_activity_rows(phase, metrics):
         if kpi_lines:
             rows.append({**md("\n".join(kpi_lines)), "element_id": "usage_summary"})
 
-    step_rows = []
+    step_rows, shown = [], 0
     groups = {}
     retained = [tool for key, tool in phase.tools.items() if key != "approval"][-ACTIVITY_VISIBLE_TOOLS:]
     for tool in retained:
@@ -660,6 +673,14 @@ def _en_activity_rows(phase, metrics):
     observations = {s["iteration"]: s for s in metrics.get("timeline", [])[-TIMELINE_LIMIT:]}
     current = metrics.get("iteration", 0)
     iterations = sorted(set(groups) | set(observations) | ({current} if current else set()))[-TIMELINE_LIMIT:]
+    earlier = [t for t in retained if t.get("iteration", 0) not in iterations
+               and (t["state"] != "done" or t.get("elapsed", 0) >= 10)]
+    priority = {"failed": 2, "running": 1, "done": 0}
+    critical = sorted(range(len(earlier)), key=lambda i: (priority[earlier[i]["state"]], i), reverse=True)[:3]
+    notable = [earlier[i] for i in sorted(critical)]
+    if metrics.get("progress") and not phase.terminal and (not phase.scene_flow or phase.body):
+        from .tool_display import safe_detail
+        step_rows.append(md("Progress · " + literal(safe_detail(metrics["progress"], 180))))
     if current > len(iterations):
         step_rows.append(md(f"<font color='grey'>Showing last {len(iterations)} of {current} loops</font>"))
     status_en, _, _ = stage_display(phase, locale="en")
@@ -670,6 +691,7 @@ def _en_activity_rows(phase, metrics):
         model_t = f"Think {literal(short_elapsed(step.get('model_elapsed')))}" if (step and step.get("model_elapsed") is not None) else "Think"
         total = max(len(tools), step.get("tools_started", 0) if step else 0)
         details = _en_tool_rows(tools, phase.terminal, summary_in_header=total == 1)
+        shown += len(tools)
         if total == 1 and len(tools) == 1:
             tool = tools[0]
             state_lbl = {"done": "✓", "failed": "Failed", "running": "Pending" if phase.terminal else "Running"}[tool["state"]]
@@ -694,8 +716,26 @@ def _en_activity_rows(phase, metrics):
             else:
                 end = "Waiting"
         title = f"<font color='grey'>{number}  {model_t}  →  </font>{end}"
+        if total > len(tools):
+            details.append(md(f"<font color='grey'>Kept {len(tools)} / {total} summaries</font>"))
         expanded = any(t["state"] in {"failed", "running"} for t in tools)
         step_rows.append(disclosure(title, details, element_id=f"loop_{iteration}", expanded=expanded, indent=False) if details else md(title))
+
+    if notable:
+        old_failures = sum(t["state"] == "failed" for t in notable)
+        fail_tag = f" · <font color='red'>{old_failures} failed</font>" if old_failures else ""
+        step_rows.append(disclosure(
+            f"Earlier notable calls ({len(notable)}){fail_tag}",
+            _en_tool_rows(notable, phase.terminal, show_round=True),
+            element_id="loop_important",
+            expanded=bool(old_failures),
+            indent=False,
+        ))
+        shown += len(notable)
+    count = max(phase.tool_count - ("approval" in phase.tools), metrics.get("tools_started") or 0)
+    if count > shown or phase.tool_count_capped:
+        lead = "At least" if phase.tool_count_capped else "Recorded"
+        step_rows.append(md(f"<font color='grey'>{lead} {count} tool calls · showing {shown} summaries</font>"))
 
     if step_rows:
         if rows:

@@ -1892,6 +1892,70 @@ class StreamResilienceRegressionTests(unittest.TestCase):
             self.assertEqual(facts_after["pending_delivery"], 2)   # open_kept + rejected
             self.assertEqual(facts_after["pending_seal"], 1)       # seal_pend
 
+    def test_en_detailed_agentloop_keeps_earlier_failures_ttft_and_cleans_boilerplate_outcomes(self):
+        from moonawn_feishu.render import activity_rows, render
+
+        phase = Phase(Identity(Route("a", "a", "default", "c"), "t-en-loop"))
+        phase.header = {
+            "style": "starflow", "edition": "veil", "header_mode": "studio", "locale": "en",
+            "identity_label": "月芒", "png": "img_still",
+        }
+        # 10 loops: loop 2 fails, loops 3..9 succeed (last loop has 2 merged calls, only 1 timed, boilerplate outcome)
+        for i in range(1, 10):
+            if i == 2:
+                phase.apply(Event(phase.identity, f"t{i}", i, "tool", "terminal", f"c{i}", "failed",
+                                  {"iteration": i, "elapsed": 1.2, "preview": "check_port", "outcome": "permission denied"}))
+            elif i == 9:
+                phase.apply(Event(phase.identity, "t9a", 90, "tool", "read_file", "c9a", "done",
+                                  {"iteration": 9, "elapsed": 0.4, "preview": "config.yaml", "outcome": "completed"}))
+                phase.apply(Event(phase.identity, "t9b", 91, "tool", "read_file", "c9b", "done",
+                                  {"iteration": 9, "preview": "config.yaml", "outcome": "success"}))
+            else:
+                phase.apply(Event(phase.identity, f"t{i}", i, "tool", "read_file", f"c{i}", "done",
+                                  {"iteration": i, "elapsed": 0.2, "preview": f"f{i}.py", "outcome": "done"}))
+        phase.body = "Final answer."
+        phase.terminal = "final"
+        phase.metrics = {
+            "model": "gpt-6.3-astra",
+            "session_tag": "ABCDEF",
+            "iteration": 10,
+            "elapsed_s": 24.5,
+            "first_body_s": 18.2,
+            "api_calls": 10,
+            "tools_started": 10,
+            "tools_done": 10,
+            "request_context": {"input": 42000, "limit": 272000},
+            "usage": {"input": 100000, "output": 1200, "cache_read": 95000},
+            "timeline": [{"iteration": i, "model_elapsed": 1.1, "ended": True} for i in range(6, 11)],
+        }
+        rows = activity_rows(phase, phase.metrics)
+        blob = json.dumps(rows, ensure_ascii=False)
+        self.assertIn("TTFT 18.2s", blob)
+        self.assertIn("42.0K/272.0K", blob)
+        self.assertIn("Showing last 5 of 10 loops", blob)
+        earlier = next((r for r in rows if r.get("element_id") == "loop_important"), None)
+        self.assertIsNotNone(earlier)
+        self.assertTrue(earlier["expanded"])
+        earlier_blob = json.dumps(earlier, ensure_ascii=False)
+        self.assertIn("#02", earlier_blob)
+        self.assertIn("permission denied", earlier_blob)
+        self.assertIn("1 failed", earlier_blob)
+        # Boilerplate outcomes stripped and partial timing explicitly annotated
+        loop9 = next((r for r in rows if r.get("element_id") == "loop_9"), None)
+        self.assertIsNotNone(loop9)
+        loop9_blob = json.dumps(loop9, ensure_ascii=False)
+        self.assertIn("×2", loop9_blob)
+        self.assertIn("1/2 timed", loop9_blob)
+        self.assertNotIn("completed", loop9_blob)
+        self.assertNotIn("success", loop9_blob)
+        self.assertIn("Recorded 10 tool calls", blob)
+
+        # Adversarial: missing first_body_s must NOT fabricate TTFT
+        phase_no_ttft = Phase(Identity(Route("a", "a", "default", "c"), "t-en-no-ttft"))
+        phase_no_ttft.header = dict(phase.header)
+        phase_no_ttft.metrics = {"model": "gpt-6.3-astra", "iteration": 1}
+        self.assertNotIn("TTFT", json.dumps(render(phase_no_ttft), ensure_ascii=False))
+
 
 if __name__ == "__main__":
     unittest.main()
