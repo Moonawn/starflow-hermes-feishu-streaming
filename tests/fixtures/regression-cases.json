@@ -1475,7 +1475,7 @@
         "test_markdown_stream.MarkdownPreviewTests.test_long_window_reconstructs_code_and_table_context",
         "test_markdown_stream.MarkdownPreviewTests.test_wide_window_only_tokenizes_bounded_lines_and_keeps_table_labels",
         "test_detail_polish.DetailPolishTests.test_borderline_report_keeps_exact_body_and_usage_in_original_card",
-        "test_loop_wait_quality.SegmentedPreviewTests.test_first_segment_rejected_after_neutral_preview_handoff"
+        "test_loop_wait_quality.SegmentedPreviewTests.test_first_segment_rejected_preserves_original_preview"
       ],
       "required_layers": [
         "offline",

@@ -74,7 +74,7 @@ def panel_card(rows, current, actions, *, busy=False, typing=True, motion=True, 
         '最近请求输入与累计用量分开；上限来自原生配置，不代表实时上下文占用。\n'
         '耗时计至执行结束，不含入站排队与投递确认；均速包含工具等待，不等于模型解码速率。\n'
         '预计时间只在运行中有足够历史样本时显示。')], element_id='metrics_help'))
-    label = "心流 · 星轨" if header_style == "starflow" else STYLE_LABELS.get(header_style, "原版星系")
+    label = "星流 · 星轨" if header_style == "starflow" else STYLE_LABELS.get(header_style, "原版星系")
     elements.append(disclosure("显示设置 · " + label,
                                settings, element_id="display_settings"))
     return {"schema": "2.0", "config": {"update_multi": True, "streaming_mode": False,

@@ -26,7 +26,7 @@ class StarflowTests(unittest.TestCase):
             card = render(phase)
             head, *body, panel = card["body"]["elements"]
             self.assertEqual(head["columns"][1]["elements"][0]["img_key"], expected)
-            self.assertIn("心流", head["columns"][0]["elements"][0]["content"])
+            self.assertIn("星流", head["columns"][0]["elements"][0]["content"])
             self.assertNotIn("ABC123", str(head))
             self.assertIn("#ABC123", str(panel))
             self.assertEqual(panel["element_id"], "metrics")

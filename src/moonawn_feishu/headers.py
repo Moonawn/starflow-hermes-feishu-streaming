@@ -14,7 +14,7 @@ class Theme:
 
 
 THEMES = {
-    "starflow": Theme("心流", "0,0,0", "66,95,115", "22,143,128", "✦"),
+    "starflow": Theme("星流", "0,0,0", "66,95,115", "22,143,128", "✦"),
     "horizon": Theme("地平晨光", "18,45,45", "242,245,231", "243,200,140", "✦"),
     "lunar": Theme("月相手札", "246,241,229", "68,62,52", "135,110,57", "☾"),
     "orrery": Theme("黄铜星仪", "34,43,49", "245,232,206", "227,189,123", "✧"),
@@ -65,7 +65,7 @@ def compact_identity_header(
     content = f"<font color='grey'>✦</font>  **{brand}**"
     if role_badge:
         content += f"  <text_tag color='{role_color}'>{role_badge}</text_tag>"
-    if title and title != brand and title not in {"心流", "Starflow"}:
+    if title and title != brand and title not in {"星流", "心流", "Starflow"}:
         content += f"  <font color='grey'>· {title}</font>"
     columns = [column([{"tag": "markdown", "text_size": "notation", "content": content}], 1)]
     if status_text:
@@ -95,14 +95,14 @@ def studio_scene_header(
     badge and elapsed duration, keeping height tight and profile identity clear.
     """
     native = not scene.background
-    default_brand = "Starflow" if locale == "en" else "心流"
+    default_brand = "Starflow" if locale == "en" else "星流"
     brand = identity_label or default_brand
     sub_color = "grey" if native else "cus-2"
     mark = f"**{brand}**" if native else f"<font color='cus-1'>**{brand}**</font>"
     if role_badge:
         mark += f"  <text_tag color='{role_color}'>{role_badge}</text_tag>"
     meta_parts = []
-    if title and title != brand and title not in {"心流", "Starflow"}:
+    if title and title != brand and title not in {"星流", "心流", "Starflow"}:
         meta_parts.append(title)
     if sub_text:
         meta_parts.append(sub_text)
@@ -142,12 +142,12 @@ def studio_scene_header(
 def scene_header(title, art_key, scene, *, identity_label="", role_badge="", role_color="blue", locale=""):
     """Native label, variable width art. Never bake the topic or any text into the GIF."""
     native = not scene.background
-    default_brand = "Starflow" if locale == "en" else "心流"
+    default_brand = "Starflow" if locale == "en" else "星流"
     brand = identity_label or default_brand
     mark = f"**{brand}**" if native else f"<font color='cus-1'>\u2002**{brand}**</font>"
     if role_badge:
         mark += f"  <text_tag color='{role_color}'>{role_badge}</text_tag>"
-    if title and title != brand and title not in {"心流", "Starflow"}:
+    if title and title != brand and title not in {"星流", "心流", "Starflow"}:
         mark += f"  <font color='{'grey' if native else 'cus-2'}'>{title}</font>"
     label = {"tag": "markdown", "text_size": "normal_v2", "content": mark}
     columns = [column([label], 0 if art_key else 1)]
