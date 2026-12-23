@@ -2041,7 +2041,10 @@ class StreamResilienceRegressionTests(unittest.TestCase):
                         consumer.on_commentary("尾声提示")
                         consumer._drain_mailbox()
                         consumer.update_metrics()
-                        await consumer.finalize_from_host("完整终稿，干净无残留。")
+                        fake_run = types.SimpleNamespace(_strip_response_attachments_for_direct_send=lambda text, _adapter: text)
+                        fake_gw = types.SimpleNamespace(run=fake_run)
+                        with unittest.mock.patch.dict(sys.modules, {"gateway": fake_gw, "gateway.run": fake_run}):
+                            await consumer.finalize_from_host("完整终稿，干净无残留。")
                         final_card = render(phase)
                         final_blob = json.dumps(final_card, ensure_ascii=False)
                         self.assertIsNone(next((e for e in final_card["body"]["elements"] if e.get("element_id") == "live_note"), None))
