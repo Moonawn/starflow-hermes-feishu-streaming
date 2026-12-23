@@ -1105,12 +1105,32 @@ def render(phase: Phase, *, ripple_key: str = "", masthead_key: str = "", galaxy
                                            role_color=role_color, locale=locale)
             # The host's public interim message is transient, never part of the
             # cumulative answer, the chat summary or the final read-back.
-            if not (phase.body or phase.terminal or waiting) and metrics.get("progress"):
+            # Show up to the latest 3 rolling stage notes while waiting for answer
+            # body; naturally replaced once body streams or turn terminates.
+            if not (phase.body or phase.terminal or waiting) and (metrics.get("progress_log") or metrics.get("progress")):
                 from .tool_display import safe_detail
-                note = safe_detail(public_snapshot(metrics["progress"]), 46)
-                if note:
-                    elements.append({**md("<font color='grey'>" + literal(note) + "</font>"),
-                                     "element_id": "live_note"})
+                raw_notes = metrics.get("progress_log")
+                if not isinstance(raw_notes, list) or not raw_notes:
+                    raw_notes = [metrics.get("progress")]
+                notes = []
+                for item in raw_notes:
+                    if not isinstance(item, str):
+                        continue
+                    cleaned = safe_detail(public_snapshot(item), 160)
+                    if cleaned and (not notes or notes[-1] != cleaned):
+                        notes.append(cleaned)
+                notes = notes[-3:]
+                if notes:
+                    if len(notes) == 1:
+                        content = f"<font color='grey'>● {literal(notes[0])}</font>"
+                    else:
+                        lines = [
+                            f"<font color='grey'>{idx:02d}  {literal(item)}</font>"
+                            for idx, item in enumerate(notes[:-1], 1)
+                        ]
+                        lines.append(f"**●** {literal(notes[-1])}")
+                        content = "\n".join(lines)
+                    elements.append({**md(content), "element_id": "live_note"})
         else:
             if transient_done:
                 elements[0] = compact_identity_header(

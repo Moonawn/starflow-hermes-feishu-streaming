@@ -1956,6 +1956,106 @@ class StreamResilienceRegressionTests(unittest.TestCase):
         phase_no_ttft.metrics = {"model": "gpt-6.3-astra", "iteration": 1}
         self.assertNotIn("TTFT", json.dumps(render(phase_no_ttft), ensure_ascii=False))
 
+    def test_rolling_live_stage_notes_bounded_sanitized_and_naturally_replaced_on_answer_and_final(self):
+        from moonawn_feishu.plugin import Dispatch, ManagedConsumer, _dispatch
+        from moonawn_feishu.render import body_text, render
+        from moonawn_feishu.runtime import Runtime, Scope
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as folder:
+                store = Store(Path(folder) / "delivery.db")
+                try:
+                    fake = FakeLark()
+                    runtime = Runtime(Engine(store, fake), interval=0.001)
+
+                    class _FakeAdapter:
+                        @staticmethod
+                        def extract_media(text):
+                            return [], text
+
+                        def __init__(self):
+                            self._moonawn = runtime
+                            self._moonawn_controls = None
+                            self._moonawn_diagnostics = None
+                            self._moonawn_scope = lambda src, sess, inb, anc: Scope(
+                                Route("t", "b", "default", src.chat_id, "", ""),
+                                sess,
+                                inb,
+                                header={
+                                    "style": "starflow", "edition": "veil", "header_mode": "studio",
+                                    "locale": "en", "identity_label": "月芒", "png": "still", "gif": "wait",
+                                },
+                            )
+
+                    adapter = _FakeAdapter()
+                    src = types.SimpleNamespace(chat_id="chat-stage", user_id="u1", chat_type="dm")
+                    scope = adapter._moonawn_scope(src, "sess-1", "inb-1", "")
+                    tok = _dispatch.set(Dispatch(adapter, scope, src))
+                    try:
+                        consumer = ManagedConsumer(adapter, "chat-stage")
+                        # Emit 5 commentary notes including duplicate, secret, <think>, silent sentinel, and >160-char note
+                        consumer.on_commentary("阶段1：已排查网关超时日志，定位到 3 条失败记录")
+                        consumer._drain_mailbox()
+                        consumer.on_commentary("NO_REPLY")
+                        consumer.on_commentary("<think>internal secret</think>\n阶段2：检查配置 token=top-secret-xyz 发现阈值偏低")
+                        consumer._drain_mailbox()
+                        consumer.on_commentary("阶段2：检查配置 token=top-secret-xyz 发现阈值偏低")  # duplicate
+                        consumer.on_commentary("阶段3：正在交叉核对最近 24 小时错误分布")
+                        consumer._drain_mailbox()
+                        consumer.on_commentary("阶段4：已汇总全部证据，" + "详细数据" * 60)  # pushes stage 1 out, capped at 160 chars
+                        consumer._drain_mailbox()
+                        consumer.update_metrics()
+
+                        phase = consumer.session.phase
+                        live_card = render(phase)
+                        note_el = next((e for e in live_card["body"]["elements"] if e.get("element_id") == "live_note"), None)
+                        self.assertIsNotNone(note_el)
+                        content = note_el["content"]
+                        # Rolling window keeps ONLY the latest 3 stages (2, 3, 4); stage 1 dropped
+                        self.assertNotIn("阶段1", content)
+                        self.assertIn("01  阶段2", content)
+                        self.assertIn("02  阶段3", content)
+                        self.assertIn("**●** 阶段4", content)
+                        self.assertNotIn("top-secret-xyz", content)
+                        self.assertNotIn("internal secret", content)
+                        self.assertNotIn("NO_REPLY", content)
+                        self.assertLessEqual(len(content), 600)
+                        self.assertEqual(body_text(live_card), "")
+
+                        # Waiting for confirmation hides live_note cleanly
+                        phase.clarify_prompt = "Proceed?"
+                        waiting_card = render(phase)
+                        self.assertIsNone(next((e for e in waiting_card["body"]["elements"] if e.get("element_id") == "live_note"), None))
+                        phase.clarify_prompt = ""
+
+                        # Once real answer deltas arrive, live_note is naturally replaced and progress history clears
+                        consumer.on_delta("最终排查结论已经生成。")
+                        consumer._drain_mailbox()
+                        consumer.update_metrics()
+                        streaming_card = render(phase)
+                        self.assertIsNone(next((e for e in streaming_card["body"]["elements"] if e.get("element_id") == "live_note"), None))
+                        self.assertEqual(body_text(streaming_card), "最终排查结论已经生成。")
+                        self.assertNotIn("progress_log", phase.metrics)
+
+                        # Even if late commentary arrives before finalize, final settled card & Agentloop have ZERO stage notes
+                        consumer.on_commentary("尾声提示")
+                        consumer._drain_mailbox()
+                        consumer.update_metrics()
+                        await consumer.finalize_from_host("完整终稿，干净无残留。")
+                        final_card = render(phase)
+                        final_blob = json.dumps(final_card, ensure_ascii=False)
+                        self.assertIsNone(next((e for e in final_card["body"]["elements"] if e.get("element_id") == "live_note"), None))
+                        self.assertEqual(body_text(final_card), "完整终稿，干净无残留。")
+                        self.assertNotIn("尾声提示", final_blob)
+                        self.assertNotIn("阶段2", final_blob)
+                        self.assertNotIn("progress_log", phase.metrics)
+                    finally:
+                        _dispatch.reset(tok)
+                finally:
+                    store.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

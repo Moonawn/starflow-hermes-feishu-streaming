@@ -53,6 +53,7 @@ class Mailbox:
         self.max_chars, self.max_tools = max_chars, max_tools
         self.deltas = self.coalesced = 0
         self.progress = None
+        self._progress_events = []
         self._lead_deadline = None
 
     @staticmethod
@@ -65,15 +66,24 @@ class Mailbox:
             return ""
         return safe_detail(visible, 180)
 
+    def _record_progress(self, note):
+        self.progress = note
+        if note:
+            if not self._progress_events or self._progress_events[-1] != note:
+                self._progress_events = (self._progress_events + [note])[-3:]
+        else:
+            self._progress_events.clear()
+
     def delta(self, text, *, interim=False):
         with self.lock:
             if self.done:
                 return
             if text is None:
-                # Hermes 1.0.2 explicitly ends a streamed public preamble via
-                # on_segment_break. Keep a short note if it arrived between two
-                # polls. A generic delta(None) is only a reset.
-                self.progress = self._public_note(self.text) if interim and self.dirty and not self.overflow else ""
+                # Hermes 1.0+ explicitly ends a streamed public preamble via
+                # on_segment_break. Keep a bounded note even if already polled.
+                # A generic delta(None) is only a reset.
+                note = self._public_note(self.text) if interim and self.text and not self.overflow else ""
+                self._record_progress(note)
                 self.text = ""
                 self._lead_deadline = None
                 return
@@ -87,14 +97,14 @@ class Mailbox:
             if text:
                 # An explicit clear preserves producer order within a batch.
                 # Later commentary may replace it before the atomic drain.
-                self.progress = ""
+                self._record_progress("")
 
     def commentary(self, text):
         with self.lock:
             if not self.done and (note := self._public_note(text)):
                 # Public assistant commentary is progress, not answer text.
-                # Keep one bounded slot; do not collect private reasoning.
-                self.progress = note
+                # Keep bounded rolling stage notes; do not collect private reasoning.
+                self._record_progress(note)
 
     def tool(self, tool_id, label, state, data=None):
         with self.lock:
@@ -123,7 +133,7 @@ class Mailbox:
             if not self.done:
                 self.done, self.final_candidate = True, final_text
 
-    def drain(self, *, include_progress=False, group_lead=False):
+    def drain(self, *, include_progress=False, include_progress_log=False, group_lead=False):
         with self.lock:
             # A burst can start with just "**" or "**周六". Give only the
             # first emphasis span a short chance to close. The normal 25ms
@@ -150,6 +160,10 @@ class Mailbox:
             self.tools.clear()
             if include_progress:
                 progress, self.progress = self.progress, None
+                if include_progress_log:
+                    events = list(self._progress_events)
+                    self._progress_events.clear()
+                    return snapshot, tools, self.done, progress, events
                 return snapshot, tools, self.done, progress
             return snapshot, tools, self.done
 

@@ -195,6 +195,7 @@ class ManagedConsumer:
         self._metric_activity_at = self._metrics_clock()
         self._metric_state = self._metric_usage = None
         self._progress = ""
+        self._progress_history = []
         self._callback_restore = []
         self._tool_started = {}
         self.host_failed = False
@@ -326,6 +327,8 @@ class ManagedConsumer:
             self._metric_at = now + (10 if waiting else interval)
             if self._progress and not terminal:
                 value["progress"] = self._progress
+                if self._progress_history:
+                    value["progress_log"] = list(self._progress_history)
             try:
                 self.session.emit("metrics", data=value)
             except sqlite3.ProgrammingError:
@@ -433,11 +436,25 @@ class ManagedConsumer:
             return False
 
     def _drain_mailbox(self):
-        text, tools, done, progress = self.mailbox.drain(include_progress=True, group_lead=self._interim_notes)
-        if progress is not None and progress != self._progress:
-            self._progress = progress
-            self._metric_at = 0
-            self._metric_activity_at = self._metrics_clock()
+        text, tools, done, progress, events = self.mailbox.drain(
+            include_progress=True, include_progress_log=True, group_lead=self._interim_notes,
+        )
+        if progress is not None:
+            changed = progress != self._progress
+            if progress:
+                for note in (events or [progress]):
+                    if note and (not self._progress_history or self._progress_history[-1] != note):
+                        self._progress_history = (self._progress_history + [note])[-3:]
+                        changed = True
+                self._progress = progress
+            else:
+                if self._progress or self._progress_history:
+                    changed = True
+                self._progress = ""
+                self._progress_history.clear()
+            if changed:
+                self._metric_at = 0
+                self._metric_activity_at = self._metrics_clock()
         if text and not self.session.phase.terminal:
             if not any(marker.startswith(text.strip()) for marker in ("NO_REPLY", "[SILENT]")):
                 self._metric_activity_at = self._metrics_clock()
